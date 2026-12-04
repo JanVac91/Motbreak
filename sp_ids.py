@@ -22,9 +22,9 @@ Uso:
   python sp_ids.py sp_029.bin --csv ids.csv         salva tutto in CSV
   python sp_ids.py pl05_pc_000.bin --free --altri sp_026.bin pc_001.bin
                                                     file del personaggio + confronto con altri file (sp, pc)
-  python sp_ids.py --pl-cartella CARTELLA_PL --sp sp_026.bin --out CARTELLA_NUOVA
+  python sp_ids.py --pl-cartella CARTELLA_PL --sp sp_026.bin --ep ep01_tbl.bin --out CARTELLA_NUOVA
                                                     crea in ogni pl00..pl07 gli ID custom che mancano: Caution 0x6C-0x6F (copie del personaggio),
-                                                    Danger 0x70 0x75-0x77, Ground 0x71-0x73, Hurt 0x132 0x133 (copie dello stage, banco A per 0-4, B per 5-7)
+                                                    Danger 0x70 0x75-0x77, Ground idle 0x71, morso zombie 0x72 0x73, Hurt 0x132 0x133 (copie dello stage, banco A per 0-4, B per 5-7)
 Creazione (blocchi placeholder in fondo al file + record compilati; l'originale non viene toccato):
   python sp_ids.py sp_029.bin --crea 0x87 --tipi-m lu --tipi-f luf --out sp_029_new.bin
   python sp_ids.py pl05_pc_000.bin --crea 0x6C --tipi luh --out pl05_new.bin
@@ -39,7 +39,7 @@ FIELDS = ("lower", "upper", "face", "hand1", "hand2")
 BONES = {"lower": 10, "upper": 12, "face": 6, "hand1": 4, "hand2": 4}
 FIELD_IDX = {"lower": 0, "upper": 1, "face": 2, "hand1": 3, "hand2": 4}
 LETTER = {"l": ("lower",), "u": ("upper",), "f": ("face",), "h": ("hand1", "hand2")}
-BANKNAME = {"A": "A (maschile)", "B": "B (femminile)", "P": "personaggio"}
+BANKNAME = {"A": "A (maschile)", "B": "B (femminile)", "P": "personaggio", "E": "nemico"}
 
 # ------------------------------------------------------------------ lettura
 def read_sections(d):
@@ -48,7 +48,7 @@ def read_sections(d):
     first = struct.unpack_from("<I", d, 12)[0]
     if first < 16 or first > len(d) or (first - 8) % 8: return []
     n = (first - 8) // 8
-    if n not in (20, 40): return []
+    if n not in (8, 20, 40): return []
     secs = []
     for k in range(n):
         s, o = struct.unpack_from("<2I", d, 8 + 8 * k)
@@ -57,14 +57,14 @@ def read_sections(d):
     return secs
 
 def kind(secs):
-    return "sp" if len(secs) == 40 else ("pl" if len(secs) == 20 else None)
+    return "sp" if len(secs) == 40 else ("pl" if len(secs) == 20 else ("en" if len(secs) == 8 else None))
 
 def banks_of(secs):
-    return ("A", "B") if len(secs) == 40 else ("P",)
+    return ("A", "B") if len(secs) == 40 else (("E",) if len(secs) == 8 else ("P",))
 
 def bank_of_section(secs, k):
     if len(secs) == 40: return "A" if k < 20 else "B"
-    return "P"
+    return "E" if len(secs) == 8 else "P"
 
 def block_info(d, off):
     """(ossa, dimensione) se off e' l'inizio di un blocco (intestazione 0x80000001/2)."""
@@ -195,7 +195,7 @@ def make_animation(d, recs, anim_id, tipi, condividi=False):
 # (nome, nuovo ID, sorgente del placeholder): "pl" = il file del personaggio, "sp" = lo stage dato come sorgente
 CUSTOM = (("caution_idle", 0x6C, "pl", 0x64), ("caution_walk", 0x6D, "pl", 0x65), ("caution_rear", 0x6E, "pl", 0x66), ("caution_run", 0x6F, "pl", 0x67),
           ("danger_idle", 0x70, "sp", 0x83), ("danger_walk", 0x75, "sp", 0x89), ("danger_rear", 0x76, "sp", 0x88), ("danger_run", 0x77, "sp", 0x89),
-          ("ground_idle", 0x71, "sp", 0x84), ("ground_forward", 0x72, "sp", 0x8E), ("ground_rear", 0x73, "sp", 0x8F),
+          ("ground_idle", 0x71, "sp", 0x84), ("bite_front", 0x72, "ep", 0x44), ("bite_rear", 0x73, "ep", 0x46),
           ("hurt_1", 0x132, "sp", 0x346), ("hurt_2", 0x133, "sp", 0x348))
 CUSTOM8 = CUSTOM                       # nome vecchio
 def bank_of_character(n): return "A" if n <= 4 else "B"      # personaggi 0-4 maschi (banco A), 5-7 femmine (banco B)
@@ -209,21 +209,27 @@ def _copy_block(src, out, o):
     while len(out) % 4: out.append(0)
     pos = len(out); out.extend(src[o:o + sz]); return pos, sz
 
-def make_custom(d, sp=None, bank=None, custom=CUSTOM):
+def make_custom(d, sp=None, bank=None, custom=CUSTOM, ep=None, riscrivi=()):
     """File del personaggio -> (bytearray nuovo, [(nome, id, campo, offset, lunghezza)], [ID saltati perche' gia' presenti]).
-    Placeholder: copie dei blocchi del record sorgente (personaggio o stage). Gli ID gia' usati nel file non vengono toccati."""
+    Placeholder: copie dei blocchi del record sorgente (personaggio, stage o ep01_tbl). Gli ID gia' usati nel file non vengono toccati,
+    tranne quelli elencati in riscrivi (il record viene puntato a blocchi nuovi; i vecchi restano orfani nel file)."""
     secs = read_sections(d)
     if len(secs) != 20: raise ValueError("non e' un file del personaggio (20 sezioni)")
     m = by_id(records(d)); msp = by_id(records(sp)) if sp is not None else None
+    mep = by_id(records(ep)) if ep is not None else None
     out = bytearray(d); rep = []; skipped = []
     face_src = m.get(0x67, {}).get("P")
     for name, nid, kind_, sid in custom:
         r = m.get(nid, {}).get("P")
         if r is None: raise ValueError("ID 0x%X (%s): il record non esiste in questo file (sezione troppo corta)" % (nid, name))
-        if not r["free"]: skipped.append((name, nid)); continue
+        if not r["free"] and nid not in riscrivi: skipped.append((name, nid)); continue
         if kind_ == "pl":
             srcfile = d; src = m.get(sid, {}).get("P")
             if src is None or src["free"]: raise ValueError("ID sorgente 0x%X (%s): manca nel file del personaggio" % (sid, name))
+        elif kind_ == "ep":
+            if mep is None: raise ValueError("%s: serve ep01_tbl.bin come sorgente" % name)
+            srcfile = ep; src = mep.get(sid, {}).get("E")
+            if src is None or src["free"]: raise ValueError("ID sorgente 0x%X (%s): manca in ep01_tbl.bin" % (sid, name))
         else:
             if msp is None: raise ValueError("%s: serve uno sp come sorgente" % name)
             srcfile = sp; src = msp.get(sid, {}).get(bank)
@@ -234,7 +240,7 @@ def make_custom(d, sp=None, bank=None, custom=CUSTOM):
             if o != F and not isinstance(block_info(srcfile, o), tuple):
                 if kind_ == "pl":
                     offs[fi] = o; rep.append((name, nid, FIELDS[fi], o, 0)); continue   # valore anomalo del personaggio: ricopiato
-                raise ValueError("ID sorgente 0x%X (%s): blocco %s non valido nello sp" % (sid, name, FIELDS[fi]))
+                raise ValueError("ID sorgente 0x%X (%s): blocco %s non valido nel file sorgente" % (sid, name, FIELDS[fi]))
             if kind_ == "pl" and o == F and fi == 2 and face_src is not None and not face_src["free"] and isinstance(block_info(d, face_src["offs"][2]), tuple):
                 o = face_src["offs"][2]
             if o == F: continue
@@ -263,10 +269,14 @@ def make_custom8(d, custom=None):         # compatibilita': solo le animazioni c
     out, rep, sk = make_custom(d, None, None, [c for c in CUSTOM if c[2] == "pl"])
     return out, rep
 
-def pl_cartella(indir, outdir, sp_path=None):
+def pl_cartella(indir, outdir, sp_path=None, ep_path=None, riscrivi_morso=False):
     """Cerca i file pl00..pl07 (*pl0N_pc_000*.bin) in indir, scrive le copie con le animazioni custom in outdir
-    e un CSV con gli offset. sp_path = sp dello stage da cui copiare i placeholder di Danger, Ground e Hurt."""
-    sp = None
+    e un CSV con gli offset. sp_path = sp dello stage da cui copiare i placeholder di Danger, Ground e Hurt;
+    ep_path = ep01_tbl.bin da cui copiare il morso dello zombie (0x72 avanti da 0x44, 0x73 dietro da 0x46)."""
+    sp = None; ep = None
+    if ep_path:
+        ep = open(ep_path, "rb").read()
+        if len(read_sections(ep)) != 8: raise ValueError("%s non sembra un ep0N_tbl (8 sezioni)" % ep_path)
     if sp_path:
         sp = open(sp_path, "rb").read()
         if len(read_sections(sp)) != 40: raise ValueError("%s non sembra un file sp (40 sezioni)" % sp_path)
@@ -275,21 +285,25 @@ def pl_cartella(indir, outdir, sp_path=None):
         mt = re.search(r"pl0([0-7])_pc_000", fn, re.I)
         if mt and fn.lower().endswith(".bin"): found.setdefault(int(mt.group(1)), []).append(fn)
     if not found: raise ValueError("Nessun file pl0N_pc_000*.bin in " + indir)
-    custom = CUSTOM if sp is not None else tuple(c for c in CUSTOM if c[2] == "pl")
-    rep = [] if sp is not None else ["ATTENZIONE: nessuno sp come sorgente, creo solo le animazioni di Caution"]
+    custom = tuple(c for c in CUSTOM if c[2] == "pl" or (c[2] == "sp" and sp is not None) or (c[2] == "ep" and ep is not None))
+    rep = []
+    if sp is None: rep.append("ATTENZIONE: nessuno sp come sorgente: salto Danger, Ground e Hurt")
+    if ep is None: rep.append("ATTENZIONE: nessun ep01_tbl.bin come sorgente: salto il morso dello zombie (0x72, 0x73)")
     csvrows = []
     for n in range(8):
         if n not in found: rep.append("pl0%d: MANCA (nessun file trovato)" % n); continue
         fn = max(found[n], key=lambda f: os.path.getmtime(os.path.join(indir, f)))
         if len(found[n]) > 1: rep.append("pl0%d: trovati %d file, uso il piu' recente: %s" % (n, len(found[n]), fn))
         d = open(os.path.join(indir, fn), "rb").read()
-        try: out, blocks, skipped = make_custom(d, sp, bank_of_character(n), custom)
+        try: out, blocks, skipped = make_custom(d, sp, bank_of_character(n), custom, ep, (0x72, 0x73) if riscrivi_morso else ())
         except ValueError as e: rep.append("pl0%d (%s): ERRORE %s" % (n, fn, e)); continue
         os.makedirs(outdir, exist_ok=True)
         open(os.path.join(outdir, fn), "wb").write(out)
         made = sorted({nid for _, nid, _, _, _ in blocks})
         rep.append("pl0%d: %s  %d -> %d byte, creati %d ID%s" % (n, fn, len(d), len(out), len(made),
                    (", gia' presenti (non toccati): " + ", ".join("0x%X" % i for _, i in skipped)) if skipped else ""))
+        if ep is not None and any(i in (0x72, 0x73) for _, i in skipped):
+            rep.append("   ATTENZIONE pl0%d: 0x72/0x73 esistono gia' (Ground avanti/indietro della versione precedente?): non sono il morso. Rilancia con --riscrivi-morso per sostituirli" % n)
         for name, nid, campo, pos, sz in blocks: csvrows.append((fn, "pl0%d" % n, name, "0x%X" % nid, campo, "0x%X" % pos, sz if sz else "valore anomalo copiato dal sorgente"))
     if csvrows:
         os.makedirs(outdir, exist_ok=True)
@@ -451,10 +465,12 @@ def gui(path=None):
         a = filedialog.askdirectory(title="Cartella con i file pl00..pl07 (pl0N_pc_000)")
         if not a: return
         spf = filedialog.askopenfilename(title="sp dello stage da cui copiare Danger, Ground e Hurt (annulla = solo Caution)", filetypes=[("sp", "*.bin"), ("tutti", "*.*")])
+        epf = filedialog.askopenfilename(title="ep01_tbl.bin da cui copiare il morso dello zombie (annulla = senza morso)", filetypes=[("ep", "*.bin"), ("tutti", "*.*")])
+        riscr = bool(epf) and messagebox.askyesno("Morso dello zombie", "Se 0x72 e 0x73 esistono gia' nei pl (Ground avanti/indietro della versione precedente), li sostituisco con il morso dello zombie?\n\nSi = sostituisce (l'originale non viene toccato, salvo in una cartella nuova)\nNo = li lascio com'e'")
         b = filedialog.askdirectory(title="Cartella di destinazione (i file originali non vengono toccati)")
         if not b: return
         if os.path.abspath(a) == os.path.abspath(b): messagebox.showerror("Errore", "La cartella di destinazione deve essere diversa."); return
-        try: rep = pl_cartella(a, b, spf or None)
+        try: rep = pl_cartella(a, b, spf or None, epf or None, riscr)
         except (OSError, ValueError) as e: messagebox.showerror("Errore", str(e)); return
         txt = "\n".join(rep); messagebox.showinfo("Fatto", txt); root.clipboard_clear(); root.clipboard_append(txt)
     for t, c in (("Apri file...", open_sp), ("Apri 2.DAT...", open_dat), ("Confronta con altri file...", open_altri), ("Animazioni custom (cartella pl)...", custom8),
@@ -496,12 +512,14 @@ def main():
     ap.add_argument("--tipi-f", default="lu", help="file sp, banco B femminile (default lu; vuoto = non scrivere)")
     ap.add_argument("--condividi", action="store_true"); ap.add_argument("--out")
     ap.add_argument("--pl-cartella", metavar="DIR", help="cartella con pl00..pl07: crea le animazioni custom in ogni file; serve --out DIR2 (e --sp per Danger, Ground, Hurt)")
+    ap.add_argument("--riscrivi-morso", action="store_true", help="con --pl-cartella --ep: se 0x72/0x73 esistono gia' (Ground della versione precedente) li sostituisce con il morso")
+    ap.add_argument("--ep", dest="ep_src", metavar="EP01", help="con --pl-cartella: ep01_tbl.bin da cui copiare il morso dello zombie (0x72 e 0x73)")
     ap.add_argument("--sp", dest="sp_src", metavar="SP", help="con --pl-cartella: sp dello stage da cui copiare i placeholder di Danger, Ground e Hurt")
     a = ap.parse_args()
     if a.pl_cartella:
         if not a.out: print("Serve --out CARTELLA_DESTINAZIONE."); return 1
         if os.path.abspath(a.pl_cartella) == os.path.abspath(a.out): print("La destinazione deve essere diversa dalla cartella di partenza."); return 1
-        try: print("\n".join(pl_cartella(a.pl_cartella, a.out, a.sp_src)))
+        try: print("\n".join(pl_cartella(a.pl_cartella, a.out, a.sp_src, a.ep_src, a.riscrivi_morso)))
         except (OSError, ValueError) as e: print("ERRORE:", e); return 1
         return 0
     if a.gui or not a.sp: return gui(a.sp)

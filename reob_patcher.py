@@ -5,9 +5,11 @@ REOB patcher - Resident Evil Outbreak File 2 (JP), file 2.DAT
 Applica (o toglie) patch scelte a un 2.DAT. Non modifica mai l'originale: salva un nuovo file.
 
   python reob_patcher.py            -> finestra
-  python reob_patcher.py --cli 2.DAT out.DAT voci_zombie caution_idle ...   (senza finestra)
+  python reob_patcher.py --cli 2.DAT out.DAT grab_sounds pl_anim no_virus ...   (senza finestra)
   python reob_patcher.py --list     -> elenco gruppi
-  python reob_patcher.py --cli --suoni 2.DAT suoni.txt out.DAT   -> scrive la tabella eventi (gruppo suoni gia' applicato)
+  python reob_patcher.py --cli --suoni 2.DAT suoni.txt out.DAT   -> scrive la tabella eventi (gruppo pl_anim gia' applicato)
+
+Gruppi: grab_sounds, pl_anim, pl_hurt, pl_morso, no_virus, gamma_attacchi, licker_presa.
 
 Indirizzi = RAM PS2; offset nel file 2.DAT = indirizzo - 0x543000.
 Ogni patch controlla i byte originali: se non coincidono (altra versione del gioco, o gia' toccata
@@ -58,7 +60,8 @@ def code_blocks():
     return out
 
 # ---------------------------------------------------------------- gruppi
-# patch = (indirizzo, byte nuovi, byte originali attesi)
+# patch = (indirizzo, byte nuovi, byte originali attesi[, alternative riconosciute come originale])
+# I gruppi vengono registrati in GROUPS (nell'ordine in cui compaiono nella finestra) dopo la sezione del morso.
 GROUPS = []   # (id, titolo, descrizione, [patch])
 
 def _code(caves, sites):
@@ -68,78 +71,24 @@ def _code(caves, sites):
     for a, new, old in sites: p.append((a, words([new]), words([old])))
     return p
 
-GROUPS.append(("voci_zombie",
-    "Voce del giocatore: zombie (FF 01)",
-    "Voce di dolore del giocatore quando lo morde uno zombie.",
-    _code([SVG_Z, SV_A, SV_B, WA], [
-        (0x576884, j(SV_A),  b_to(0x576884, RET)),
-        (0x5768A4, j(SV_A),  b_to(0x5768A4, RET)),
-        (0x5768C4, j(SV_B),  b_to(0x5768C4, RET)),
-        (0x5768E4, j(SV_B),  b_to(0x5768E4, RET)),
-        (0x57697C, j(SV_B),  b_to(0x57697C, RET)),
-        (0x576998, jal(WA),  jal(0x56B150)),
-    ])))
-GROUPS.append(("voce_14",
-    "Voce del giocatore: nemico 14 (anim 0x33)",
-    "Voce del giocatore quando lo afferra la pianta (nemico 14).",
-    _code([C14], [(0x576F94, j(C14), b_to(0x576F94, 0x576FB4))])))
-GROUPS.append(("voce_17",
-    "Voce del giocatore: nemico 17 (anim 0x36)",
-    "Voce del giocatore quando lo afferra il nemico 17 (non verificata in gioco).",
-    _code([C17], [(0x56A9F8, j(C17), b_to(0x56A9F8, 0x56AB5C))])))
-GROUPS.append(("voce_1d",
-    "Voce del giocatore: nemico 1D (anim 0x33/0x34)",
-    "Voce del giocatore quando lo lancia l'elefante (nemico 1D).",
-    _code([W1D, SV_1D], [(0x577594, jal(W1D), jal(0x56B560))])))
+# ---- Player Sounds when enemy grabs: zombie (FF 01), pianta (nemico 14), nemico 17, elefante (nemico 1D) ----
+_GRAB = _code([SVG_Z, SV_A, SV_B, WA, C14, C17, W1D, SV_1D], [
+    # zombie (FF 01): voce di dolore quando lo morde uno zombie
+    (0x576884, j(SV_A),  b_to(0x576884, RET)),
+    (0x5768A4, j(SV_A),  b_to(0x5768A4, RET)),
+    (0x5768C4, j(SV_B),  b_to(0x5768C4, RET)),
+    (0x5768E4, j(SV_B),  b_to(0x5768E4, RET)),
+    (0x57697C, j(SV_B),  b_to(0x57697C, RET)),
+    (0x576998, jal(WA),  jal(0x56B150)),
+    # nemico 14 (anim 0x33): lo afferra la pianta
+    (0x576F94, j(C14), b_to(0x576F94, 0x576FB4)),
+    # nemico 17 (anim 0x36): non verificata in gioco
+    (0x56A9F8, j(C17), b_to(0x56A9F8, 0x56AB5C)),
+    # nemico 1D (anim 0x33/0x34): lo lancia l'elefante
+    (0x577594, jal(W1D), jal(0x56B560)),
+])
 
 def le2(v): return struct.pack("<H", v)
-
-def _row(a, flags, q, ida, idb): return struct.pack("<4H", flags, q, ida, idb)
-
-_idle = [
-    (0x733A2E, le2(0x82), le2(0)),       # riga 117, gambe (canale 0) = 0x82
-    (0x733A36, le2(0x82), le2(0)),       # riga 118
-]
-for c in range(8):                       # righe di destinazione della transizione 0x2051 (riga 13 -> 494+personaggio)
-    a = 0x7345F0 + 8 * c
-    _idle.append((a, _row(a, 0x10, 0, 0x82, 0), _row(a, 0x20, 0, 0, 0x64)))
-_idle50 = []
-for c in range(8):                       # transizione 0x2050 (riga 12 -> 486+personaggio)
-    a = 0x7345B0 + 8 * c
-    _idle50.append((a, _row(a, 0x10, 0, 0x82, 0), _row(a, 0x20, 0, 0, 0x6B)))
-
-_walk = [(0x732A2A, le2(0xBD), le2(3)),     # camminata avanti  (azione 3, variante 1 = Caution)
-         (0x732A32, le2(0xBE), le2(4)),     # camminata indietro (azione 4)
-         (0x732A3A, le2(0xBF), le2(5))]     # corsa (azione 5)
-
-GROUPS.append(("caution",
-    "Caution (arancione): animazioni complete",
-    "Vecchia versione: Caution animato con le animazioni dello stage (richiede l'ID 0x82 negli sp). Esclusivo con 'pl_custom'.",
-    _idle + _idle50 + _walk))
-
-def _a0(n): return struct.pack("<I", 0x24040000 | n)       # addiu a0, zero, n  (fotogramma dell'evento sonoro)
-def _a3(n): return struct.pack("<I", 0x24070000 | n)       # addiu a3, zero, n  (voce/suono dell'evento)
-GROUPS.append(("danger",
-    "Danger (rosso): corsa con la nuova animazione (ID 0x87) e suoni",
-    "Vecchia versione: corsa Danger con l'ID 0x87 dello stage, con suoni. Esclusivo con 'pl_custom'.",
-    [(0x733A8C, le2(0x87), le2(0x89)),                    # riga 0x81: ID_a
-     (0x733A8E, le2(0x87), le2(0x89)),                    # riga 0x81: ID_b
-     (0x732A3C, le2(0x81), le2(0x81), (le2(0x136),)),     # casella: deve restare 0x81 (0x136 = versione vecchia del patcher)
-     # suoni, dispatcher CE9=0 (0x56B640)
-     (0x56C4E0, _a0(0x12), _a0(0x1A)),   # passo 1 (slot di ritardo del confronto con 0x87)
-     (0x56CAC8, _a0(0x2C), _a0(0x52)),   # passo 2
-     (0x56CB00, _a0(5),    _a0(0x5C)),   # respiro (ramo giocatore)
-     (0x56CB04, _a0(5),    _a0(0x5C)),   # respiro (ramo che cade)
-     (0x56CB10, _a3(8),    _a3(0x0A)),   # voce del respiro: 8/9 come nella corsa di Fine e Caution
-     (0x56CB2C, _a3(2),    _a3(3)),      # stessa cosa nel ramo NPC
-     # suoni, dispatcher CE9=1 (0x570430)
-     (0x5713AC, _a0(0x12), _a0(0x28)),
-     (0x5718F8, _a0(0x2C), _a0(0x3C), (_a0(0x32),)),   # 0x32 = valore scritto dalla versione vecchia
-     (0x571918, _a0(5),    _a0(0x2E)),
-     (0x57191C, _a0(5),    _a0(0x2E)),
-     (0x571928, _a3(8),    _a3(0x0A)),
-     (0x571944, _a3(2),    _a3(3))]))
-
 
 # ---------------------------------------------------------------- animazioni dal file del personaggio
 ROW0 = 0x733680
@@ -172,21 +121,17 @@ _action(_PL, [(0x81, _r(0x10, 0, 0x89, 0x89))], 0x2E6, _EMPTY, _r(0x20, 0, 0x77,
 _PL.append((0x732A3C, le2(0x81), le2(0x81), (le2(0x136),)))                                       # casella Danger corsa
 # Ground (a terra)
 _action(_PL, [(0xB0, _r(0x10, 1, 0x84, 0x84))], 0xFAA, _ZERO, _r(0x20, 1, 0x71, 0x71))          # idle
-_action(_PL, [(r, _r(0x10, 1, 0x8E, 0x8E)) for r in (0xB2, 0xB4, 0xB5)], 0xFB2, _ZERO, _r(0x20, 1, 0x72, 0x72))   # avanti
-_action(_PL, [(0xB3, _r(0x10, 2, 0x8F, 0x8F))], 0xFBA, _ZERO, _r(0x20, 2, 0x73, 0x73))          # indietro
-GROUPS.append(("pl_custom",
-    "Caution, Danger e Ground dal file del personaggio",
-    "Richiede in tutti i pl0N_pc_000 gli ID 0x6C-0x6F, 0x70, 0x75-0x77, 0x71-0x73 (sp_ids.py). Esclusivo con 'caution' e 'danger'.",
-    _PL))
+for _r_ in (0xB2, 0xB4, 0xB5):                                  # Ground avanti e indietro tornano allo stage: ripara la versione precedente
+    _PL.append((_rowaddr(_r_), _r(0x10, 1, 0x8E, 0x8E), _r(0x10, 1, 0x8E, 0x8E), (_anchor(0xFB2),)))
+_PL.append((_rowaddr(0xB3), _r(0x10, 2, 0x8F, 0x8F), _r(0x10, 2, 0x8F, 0x8F), (_anchor(0xFBA),)))
+for _c_ in range(8):
+    _PL.append((_rowaddr(0xFB2 + _c_), _ZERO, _ZERO, (_r(0x20, 1, 0x72, 0x72),)))
+    _PL.append((_rowaddr(0xFBA + _c_), _ZERO, _ZERO, (_r(0x20, 2, 0x73, 0x73),)))
 _HURT = []
 _action(_HURT, [(0x1A1, _r(0x10, 0, 0x345, 0))], 0xFC2, _ZERO, _r(0x20, 0, 0x132, 0x132))     # hurt 0x345 -> 0x132 (busto e gambe)
 _action(_HURT, [(0x1A9, _r(0x10, 0, 0x347, 0))], 0xFCA, _ZERO, _r(0x20, 0, 0x133, 0x133))     # hurt 0x347 -> 0x133
 for _row_, _old_ in ((0x1A4, _r(0x10, 0, 0x346, 0x346)), (0x1AC, _r(0x10, 0, 0x348, 0x348))):  # ripara la versione precedente (0x346/0x348)
     _HURT.append((_rowaddr(_row_), _old_, _old_, (_anchor(0xFC2 if _row_ == 0x1A4 else 0xFCA),)))
-GROUPS.append(("pl_hurt",
-    "Hurt 0x345 e 0x347 dal file del personaggio",
-    "Richiede in tutti i pl0N_pc_000 gli ID 0x132 (hurt 0x345) e 0x133 (hurt 0x347) (sp_ids.py).",
-    _HURT))
 
 # ---- suoni degli ID nuovi e tabella eventi --------------------------------------------------------------
 # Il selettore 0x56A7F0 e' agganciato a un blocco di codice (ENG). Il blocco: 1) traduce gli ID del personaggio
@@ -214,7 +159,8 @@ SND_T = SND_C + 0x2C    # tabella ID 0x6C..0x77 -> ID originale (0 = invariato)
 SND_R = SND_C + 0x38    # uscita del selettore: rimette gli ID originali
 SND_OLDH = 0x739ED0     # (versioni precedenti: ingresso del selettore; ora vuoto)
 ENG = 0x72A540          # blocco di codice (area da verificare libera: 0x72A540-0x72AD8F)
-TBL_END = 0x72AD90
+BT = 0x72ACE0           # hook del morso (gruppo pl_morso): 0x72ACE0-0x72AD8F
+TBL_END = BT            # la tabella eventi finisce dove inizia l'hook del morso
 SND_TAB = bytes([0, 0x65, 0x66, 0x67, 0x83, 0x84, 0x8E, 0x8F, 0, 0x89, 0x89, 0x89])
 def _asm(base, items):
     """items: parola | ('L', nome) | ('beq'|'bne', rs, rt, nome) | ('j', nome|indirizzo) ; due passate"""
@@ -306,10 +252,156 @@ _SND_OLD_SITES = [(0x56B654, daddu(S0, A0, ZERO), j(0x739ED0)), (0x56BB84, lhu(V
                   (0x570568, b_to(0x570568, 0x570978), b_to(0x570568, 0x570974))]
 for _a, _orig, _alt in _SND_OLD_SITES:
     _SND.append((_a, words([_orig]), words([_orig]), (words([_alt]),)))     # ripara le versioni precedenti
-GROUPS.append(("pl_suoni",
-    "Suoni delle animazioni del personaggio",
-    "Fa suonare passi e respiro agli ID 0x6C-0x77 con qualunque valore di CE9 e abilita la tabella eventi di suoni.txt (zona 0x72A540-0x72AD8F).",
-    _SND))
+
+# ---- morso dello zombie dal file del personaggio ---------------------------------------------------------
+# La presa dello zombie cerca le animazioni 0x44/0x45 (avanti) e 0x46/0x47 (dietro) nella tabella dello zombie (ep01_tbl.bin).
+# L'hook agganciato all'ingresso di 0x55E190 (imposta animazione) le fa cercare nella tabella del file del personaggio
+# (obj+0x51C) con gli ID 0x72 (avanti) e 0x73 (dietro), e all'uscita rimette l'ID originale in obj+0x1F2+0x20*canale.
+# Vale solo per il giocatore (obj+2 == 0) preso da uno zombie (CE8 == 0xFF, CE9 == 1).
+def _morso(S, RST_):
+    T0 = 8; RA = 31
+    items = [
+        addiu(SP, SP, -0x70),                                                   # istruzione sostituita dal salto
+        _lbu(V1, A0, 2), ('bne', V1, ZERO, 'GO'), _lbu(V1, A0, 0xCE8),
+        addiu(AT, ZERO, 0xFF), ('bne', V1, AT, 'GO'), _lbu(V1, A0, 0xCE9),
+        addiu(AT, ZERO, 1), ('bne', V1, AT, 'GO'), addiu(V1, A2, -0x44),
+        _sltiu(AT, V1, 4), ('beq', AT, ZERO, 'GO'), NOP,
+        _lui(T0, 0x73), _sw(RA, T0, _off(S)), _sw(A0, T0, _off(S + 4)), _sh(A2, T0, _off(S + 8)), _sh(A3, T0, _off(S + 12)),
+        _sltiu(AT, V1, 2), addiu(A2, ZERO, 0x73), ('beq', AT, ZERO, 'SET'), NOP,
+        addiu(A2, ZERO, 0x72),
+        ('L', 'SET'), _lw(A1, A0, 0x51C), _lui(RA, RST_ >> 16), _ori(RA, RA, RST_ & 0xFFFF),
+        ('L', 'GO'), j(0x55E198), NOP,
+        ('L', 'RST'),
+        _lui(T0, 0x73), _lw(V1, T0, _off(S + 4)), lhu(AT, T0, _off(S + 8)), lhu(T1, T0, _off(S + 12)), _sll(T1, T1, 5),
+        daddu(V1, V1, T1), _sh(AT, V1, 0x1F2), _lw(RA, T0, _off(S)), JR_RA, NOP]
+    return _asm(BT, items)
+_w0, _lab0 = _morso(BT + 0x80, 0)
+BT_RST = _lab0['RST']
+_w1, _lab1 = _morso(BT + 0x80, BT_RST)
+BT_S = BT + ((len(_w1) * 4 + 0xF) & ~0xF)          # scratch (16 byte) subito dopo il codice
+assert BT_S + 16 <= 0x72AD90
+_w1, _lab1 = _morso(BT_S, BT_RST)
+assert _lab1['RST'] == BT_RST and BT + len(_w1) * 4 <= BT_S
+_MORSO = [(BT, words(_w1).ljust(BT_S + 16 - BT, b"\0"), b"\0" * (BT_S + 16 - BT)),
+          (0x55E190, words([j(BT)]), words([addiu(SP, SP, -0x70)]))]
+
+# ---- virus disattivato -------------------------------------------------------------------------------------
+# Il virus e' obj+0xBC4 (intero a 32 bit, centesimi di percento: 817 = "8.17%"; oggetto giocatore = 0x47BD30 + indice*0x1100).
+def _nv(a, new, old): return (a, words([new]), words([old]))
+_NOVIRUS = [
+    # 1. non sale nel tempo. Funzione 0x63B1F0, fine: calcola il nuovo valore, chiama 0x63BBD0(oggetto, vecchio, nuovo)
+    #    e salva a obj+0xBC4. Ora passa "nuovo = vecchio" alla routine e salta la store: il valore non cambia mai
+    #    e la routine non vede nessuna variazione (niente soglie, suoni o trasformazione).
+    _nv(0x63BB90, daddu(A2, A1, ZERO), daddu(A2, S0, ZERO)),         # daddu a2,s0,zero -> daddu a2,a1,zero
+    _nv(0x63BB94, NOP,                 0xAE300BC4),                  # sw s0,0xBC4(s1)  -> nop
+    # 2. non sale con i colpi. Funzione 0x633950 ("aggiungi virus"): il ramo di somma non viene piu' preso,
+    #    la funzione esce restituendo 0 come negli altri casi di uscita.
+    _nv(0x633A1C, b_to(0x633A1C, 0x633B18), 0x10400003),             # beq v0,zero,0x633A2C -> beq zero,zero,0x633B18
+    # 3. l'HUD del virus non viene avviato. Funzione 0x6BC0C0 (chiamata ogni frame da 0x63B1F0): crea la risorsa,
+    #    suona l'effetto e imposta i flag. Esce subito. Le due istruzioni vanno cambiate insieme: la seconda
+    #    e' lo slot di ritardo del salto.
+    _nv(0x6BC0C0, JR_RA, addiu(SP, SP, -0x20)),                      # addiu sp,sp,-0x20 -> jr ra
+    _nv(0x6BC0C4, NOP,   _lui(AT, 0x31)),                            # lui at,0x31       -> nop
+    # 4. l'HUD del virus non viene disegnato. Funzione 0x6BC1C0: legge la percentuale (0x63BD60) e disegna anello e cifre.
+    #    Esce subito. Anche qui le due istruzioni insieme: sd ra,0x20(sp) non deve girare con lo sp non abbassato.
+    _nv(0x6BC1C0, JR_RA, addiu(SP, SP, -0x30)),                      # addiu sp,sp,-0x30 -> jr ra
+    _nv(0x6BC1C4, NOP,   SD_RA | 0x20),                              # sd ra,0x20(sp)    -> nop
+]
+
+# ---- attacchi dei nemici ---------------------------------------------------------------------------------
+# Le funzioni di decisione scrivono lo stato (obj+8) e il sotto-stato (obj+9) del nemico. Numero casuale: 0x1AE5C0 (SLPM), a0 = 1.
+def _andi(rt, rs, imm): return 0x30000000 | (rs << 21) | (rt << 16) | (imm & 0xFFFF)
+RAND = 0x1AE5C0
+# Hunter Gamma (tipo 0x17), decisione 0x582030 (s1 = gamma, s0 = bersaglio), ramo fuori dall'acqua.
+# Originale: pausa obj+0xC finita, 0x57E660 vero, HP del bersaglio <= HP max / 4 e |dislivello| < 20 -> 2/3 (ingoio);
+# altrimenti 0x582218 (schiaffo 2/7 entro 120, o cammina). Ora il controllo HP sparisce e, se pausa, portata e
+# dislivello vanno bene, il sotto-stato e' a caso: 7 (schiaffo) 50%, 3 (ingoio) 25%, 0 (schiaffo forte) 25%:
+# v0 = (0x00030707 >> ((rand & 3) * 8)) & 0xFF. Blocco 0x5821C4-0x582214 riscritto (prima |dislivello|, poi il caso).
+# Le versioni precedenti (tirata 2/1 o 2/5: senza acqua non parte) sono riconosciute come originale e sostituite.
+_GM_A = 0x5821C4
+_GM_ORIG = [0x86030542, 0x86040540, 0x04610003, 0x00031083, 0x24620003, 0x00021083, 0x0044082A, 0x1420000D,
+            MOVS_F12_F20, 0x0C064794, NOP, 0x3C0241A0, 0x44820800, NOP, 0x46010034, 0x45000005,
+            0x24030002, 0x24020003, 0xA2230008, 0x1000001F, 0xA2220009]
+_GM_V1 = list(_GM_ORIG)                                   # versione precedente (gamma_ingoio: solo ingoio al 50%)
+_GM_V1[0:8] = [jal(RAND), addiu(A0, ZERO, 1), _andi(V0, V0, 1), _beq(0x5821D0, 0x582218, V0, ZERO), NOP, NOP, NOP, NOP]
+_GM_NEW = [MOVS_F12_F20, 0x0C064794, NOP,                 # 1C4 f0 = |dislivello| (0x191E50)
+           0x3C0241A0, 0x44820800, NOP,                   # 1D0 f1 = 20.0
+           0x46010034,                                    # 1DC c.olt.s f0,f1
+           0x45000000 | ((0x582218 - 0x5821E4) >> 2), NOP,  # 1E0 bc1f 0x582218 (schiaffo o cammina, come prima)
+           jal(RAND), addiu(A0, ZERO, 1),                 # 1E8 numero casuale
+           _andi(V0, V0, 3), _sll(V0, V0, 3),             # 1F0 v0 = (rand & 3) * 8
+           _lui(AT, 0x0003), _ori(AT, AT, 0x0707),        # 1F8 at = 0x00030707
+           0x00411006, _andi(V0, V0, 0xFF),               # 200 srlv v0,at,v0 ; andi 0xFF
+           addiu(V1, ZERO, 2), 0xA2230008,                # 208 sb v1,8(s1) -> stato 2
+           b_to(0x582210, 0x582290), 0xA2220009]          # 210 b 0x582290 ; sb v0,9(s1)
+assert len(_GM_NEW) == len(_GM_ORIG) == 21
+_GM_V2 = list(_GM_NEW); _GM_V2[13:15] = [_lui(AT, 0x0100), _ori(AT, AT, 0x0703)]   # versioni precedenti di gamma_attacchi
+_GM_V3 = list(_GM_NEW); _GM_V3[13:15] = [_lui(AT, 0x0500), _ori(AT, AT, 0x0703)]
+_GAMMA = [(_GM_A, words(_GM_NEW), words(_GM_ORIG), (words(_GM_V1), words(_GM_V2), words(_GM_V3)))]
+# Licker (tipo 0x00), decisione 0x5FC130 (s1 = licker). Smistamento su obj+0xBBB (0 pavimento, 1 parete, 2 soffitto).
+# Pavimento, bersaglio di fronte (angolo +-0x2000) ed entro 130: prima sempre 2/0 (graffio). Ora sotto-stato a caso
+# 0/1/2 = graffio (2/0), lingua (2/1), lancio della presa (2/2), un terzo ciascuno ((rand & 0xFFF) * 3 >> 12).
+# Oltre 130 resta tutto come prima (lingua a caso fino a 600, poi movimento). Parete e soffitto invariati.
+# Per fare spazio il blocco del pavimento sale di 5 istruzioni: il primo lh va nello slot di ritardo del salto alla parete
+# (anche la parete comincia con lo stesso lh), sparisce l'uscita per BBB > 2 (BBB vale solo 0, 1, 2) e i nop di ritardo
+# ospitano istruzioni innocue per l'altro ramo. a0 = 1 e a1 = 2 arrivano dallo smistamento (0x5FC19C/0x5FC1A4).
+_LK_A = 0x5FC1AC
+_LK_ORIG = [NOP,                                                                    # 0x5FC1AC nop (ritardo beq parete)
+            _beq(0x5FC1B0, 0x5FC1C0, V1, ZERO), NOP, b_to(0x5FC1B8, 0x5FC3F0), LD_RA_SP | 0x20,
+            0x86230BF4, 0x28612000, 0x1020000F, 0x24040001, 0x2861E001, 0x1420000B, NOP,
+            0xC6210BEC, 0x3C034302, 0x44830000, NOP, 0x46000836, 0x45000004, NOP,
+            0xA2250008, 0x1000007B, 0xA2200009]
+_LK_V1 = list(_LK_ORIG)                                                             # versione precedente (17 nov, prima prova)
+_LK_V1[1] = jal(RAND); _LK_V1[3] = _andi(V0, V0, 1); _LK_V1[4] = _bne(0x5FC1BC, 0x5FC354, V0, ZERO); _LK_V1[18] = addiu(A1, ZERO, 2)
+_LK_NEW = [0x86230BF4,                                  # 1AC lh v1,0xBF4(s1)      (ritardo del beq parete)
+           0x28612000,                                  # 1B0 slti at,v1,0x2000
+           _beq(0x5FC1B4, 0x5FC208, AT, ZERO),          # 1B4 beqz at,0x5FC208     (fuori angolo: lingua o movimento)
+           0x2861E001,                                  # 1B8 slti at,v1,-0x1FFF
+           _bne(0x5FC1BC, 0x5FC208, AT, ZERO),          # 1BC bnez at,0x5FC208
+           0xC6210BEC,                                  # 1C0 lwc1 f1,0xBEC(s1)    (ritardo)
+           0x3C034302, 0x44830000, NOP,                 # 1C4 f0 = 130.0
+           0x46000836,                                  # 1D0 c.ole.s f1,f0
+           0x45000000 | ((0x5FC208 - 0x5FC1D8) >> 2),   # 1D4 bc1f 0x5FC208
+           0xA2250008,                                  # 1D8 sb a1,8(s1)          (stato 2; l'altro ramo lo riscrive sempre)
+           jal(RAND), NOP,                              # 1DC numero casuale (a0 = 1)
+           _andi(V0, V0, 0xFFF), _sll(V1, V0, 1), 0x00431021, 0x00021302,   # 1E4 v0 = (v0 & 0xFFF) * 3 >> 12
+           b_to(0x5FC1F4, 0x5FC3EC), 0xA2220009,        # 1F4 b fine ; sb v0,9(s1)
+           NOP, NOP]
+assert len(_LK_NEW) == len(_LK_ORIG) == 22
+_LICKER = [(_LK_A, words(_LK_NEW), words(_LK_ORIG), (words(_LK_V1),))]
+
+GROUPS.append(("grab_sounds",
+    "Player Sounds when enemy grabs",
+    "Voce di dolore del giocatore quando lo afferrano: zombie (FF 01), pianta (nemico 14), nemico 17 (non verificata in gioco) "
+    "ed elefante che lo lancia (nemico 1D).",
+    _GRAB))
+GROUPS.append(("pl_anim",
+    "Caution, Danger e Ground idle dal file del personaggio (con i suoni delle animazioni)",
+    "Richiede in tutti i pl0N_pc_000 gli ID 0x6C-0x6F, 0x70, 0x75-0x77, 0x71 (sp_ids.py). Ground avanti e indietro tornano allo stage. "
+    "Fa suonare passi e respiro agli ID 0x6C-0x77 con qualunque valore di CE9 e abilita la tabella eventi di suoni.txt (zona 0x72A540-0x72ACDF).",
+    _PL + _SND))
+GROUPS.append(("pl_hurt",
+    "Hurt 0x345 e 0x347 dal file del personaggio",
+    "Richiede in tutti i pl0N_pc_000 gli ID 0x132 (hurt 0x345) e 0x133 (hurt 0x347) (sp_ids.py).",
+    _HURT))
+GROUPS.append(("pl_morso",
+    "Morso dello zombie dal file del personaggio (0x72 avanti, 0x73 dietro)",
+    "Richiede in tutti i pl0N_pc_000 gli ID 0x72 (morso avanti 0x44/0x45) e 0x73 (morso dietro 0x46/0x47) (sp_ids.py --ep). Zona 0x72ACE0-0x72AD8F.",
+    _MORSO))
+GROUPS.append(("no_virus",
+    "Virus disattivato",
+    "Il virus non aumenta ne' nel tempo ne' con i colpi, per tutti e 4 i giocatori, e l'anello con la percentuale non viene avviato "
+    "ne' disegnato (nessun suono dell'HUD). Le pillole antivirus non servono piu'. Un virus gia' presente (es. portato da uno stage "
+    "precedente) non scende.",
+    _NOVIRUS))
+GROUPS.append(("gamma_attacchi",
+    "Hunter Gamma: schiaffo, ingoio e schiaffo forte a terra",
+    "Fuori dall'acqua il Gamma sceglie a caso: schiaffo meta' delle volte, ingoio e schiaffo forte un quarto ciascuno, in qualunque stato sia il personaggio.",
+    _GAMMA))
+GROUPS.append(("licker_presa",
+    "Licker: presa anche da terra",
+    "A terra, da vicino, il Licker sceglie a caso tra graffio, lingua e presa (prima la presa la faceva solo dal soffitto).",
+    _LICKER))
 
 # ---- tabella eventi da suoni.txt --------------------------------------------------------------------
 # riga: ID  fotogramma  evento [argomenti]      (# = commento; fotogramma = numero del fotogramma, parte da 0)
@@ -343,15 +435,15 @@ def parse_suoni(text):
     tab = b"".join(struct.pack("<HHBBBB", i, fr, t, a2, a3, 0) for i, fr, t, a2, a3 in ev)
     return tab, ["%d eventi scritti nella tabella" % len(ev)]
 def write_suoni(buf, text):
-    """scrive la tabella eventi nel 2.DAT (serve il gruppo pl_suoni applicato)"""
-    if state(buf, "pl_suoni") != "applied":
-        raise ValueError("Applica prima il gruppo 'Suoni delle animazioni del personaggio'.")
+    """scrive la tabella eventi nel 2.DAT (serve il gruppo pl_anim applicato)"""
+    if state(buf, "pl_anim") != "applied":
+        raise ValueError("Applica prima il gruppo 'Caution, Danger e Ground idle dal file del personaggio (con i suoni delle animazioni)'.")
     tab, msgs = parse_suoni(text)
     out = bytearray(buf)
     o = SND_TBL - BASE; n = TBL_END - SND_TBL
     out[o:o + n] = (tab + b"\0" * 8).ljust(n, b"\0")
     return out, msgs
-EXCLUSIVE = [("pl_custom", "caution"), ("pl_custom", "danger")]
+EXCLUSIVE = []    # coppie di gruppi che scrivono sulle stesse righe (oggi nessuna)
 
 GROUP_IDS = [g[0] for g in GROUPS]
 def group(gid):

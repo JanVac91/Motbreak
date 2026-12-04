@@ -65,7 +65,7 @@ UNIT_ROT = 1.0
 UNIT_ROT_FACE = 0.5
 UNIT_LOC = 0.4
 UNIT_LOC_ROOT = 0.2     # Node0-2: e' l'avanzamento del personaggio
-UNIT_LOC_FACE = 0.1
+UNIT_LOC_FACE = 0.08     # unita' di gioco: le palpebre si muovono in tutto di ~1.75, le sopracciglia di ~+-0.8
 UNIT_SCALE = 0.02
 
 
@@ -109,7 +109,7 @@ def node_div(node, prop, fmt):
     if fmt == 0x22:
         return 1.0
     if 23 <= node <= 27 and prop == "loc":
-        return FACE_PRECISION_ALT if node in (24, 26) else FACE_PRECISION
+        return LOC_PRECISION      # location del viso: raw / 16 come le altre (unita' di gioco)
     if prop == "scale":
         return SCL_PRECISION
     if prop == "loc":

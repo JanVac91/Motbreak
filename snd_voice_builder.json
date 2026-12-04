@@ -1,0 +1,9 @@
+{
+ "template": "D:\\REOTools\\createdTools\\Motbreak\\ready_to_use.snd",
+ "rate": 22050,
+ "compression": "Medium",
+ "peak_db": -1.0,
+ "trim": true,
+ "ffmpeg": "D:/REOTools/createdTools/Motbreak/ffmpeg-n9.0-latest-win64-gpl-9.0/bin/ffmpeg.exe",
+ "last_dir": "C:/Users/Gianluca/Desktop/Nuova cartella (2)"
+}

@@ -49,7 +49,7 @@ import struct
 import sys
 import zlib
 
-__version__ = "1.0.2"
+__version__ = "1.0.3"
 
 # =============================================================================
 #  Utilita'
@@ -2215,12 +2215,20 @@ def build_mesh(scene, model, bone_index, mat_mapping, default_mat, opts, stats):
         else:
             col = (0.0, 0.0, 0.0, 255.0)
         wts = cp_wp[cp] if cp_wp is not None else ()
-        key = (pos, nn, uv, col, wts)
+        data = (pos, nn, uv, col, wts)
+        # chiave di confronto con tolleranza: normali e UV che differiscono solo per rumore di
+        # virgola mobile (1e-8, tipico dell'export di Blender) contano come lo stesso vertice;
+        # nel file resta il valore esatto del primo vertice incontrato (v1.0.3: prima ogni angolo
+        # di triangolo diventava un vertice a se' e le strip erano di un solo triangolo)
+        key = (pos,
+               tuple(round(x, 3) for x in nn) if nn else None,
+               (round(uv[0], 5), round(uv[1], 5)) if uv else None,
+               col, wts)
         vi = vkey.get(key)
         if vi is None:
             vi = len(vdata)
             vkey[key] = vi
-            vdata.append(key)
+            vdata.append(data)
         return vi
 
     pos_by_pv = [world[cp_of_pv[pv]] for pv in range(len(cp_of_pv))]

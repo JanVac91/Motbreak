@@ -1,10 +1,10 @@
 bl_info = {
-    "name": "Capcom Outbreak Animation Exporter (V2.11)",
+    "name": "Capcom Outbreak Animation Exporter (V2.12)",
     "author": "CarlVercetti & Claude",
-    "version": (2, 11, 0),
+    "version": (2, 12, 0),
     "blender": (3, 0, 0),
     "location": "File > Export > Capcom Outbreak Exporter (.mot)",
-    "description": "V2.11: Auto Loop reads loop/loop_frame from imported action",
+    "description": "V2.12: face locations (Node23-27) in game units for actions marked face_units=game",
     "category": "Import-Export",
 }
 
@@ -13,6 +13,79 @@ import struct
 from bpy_extras.io_utils import ExportHelper
 from bpy.props import IntProperty, BoolProperty
 import os
+
+# ============================================================
+# LOCATION FACCIALI (Node23-27) IN UNITA' DI GIOCO  - blocco condiviso v1
+# Nel gioco la location di sopracciglia, palpebre e mandibola e' la posizione
+# ASSOLUTA dell'osso rispetto al padre (Node22), in unita' di gioco: raw / 16,
+# come tutte le altre location. In Blender si mostra come scarto dalla posa a
+# riposo:  blender = raw/16 - riposo   ;   raw = round((blender + riposo) * 16)
+# Le action con  action["face_units"] == "game"  usano questa regola. Le action
+# senza etichetta sono quelle vecchie (raw / -256, palpebre raw / -512) e
+# vengono ancora esportate con la regola vecchia: escono identiche a prima.
+# ============================================================
+
+FACE_LOC_NODES = (23, 24, 25, 26, 27)
+FACE_LOC_DIV = 16.0
+FACE_LEGACY_DIV = {23: -256.0, 24: -512.0, 25: -256.0, 26: -512.0, 27: -256.0}
+FACE_REST_STD = {                 # offset dal padre (Node22) nello scheletro standard (t-pose.bvh)
+    23: (3.0, 7.446762, 8.0),
+    24: (3.054706, 6.600006, 7.983146),
+    25: (-3.0, 7.446762, 8.0),
+    26: (-3.0, 6.600006, 8.0),
+    27: (0.0, 2.459518, 0.736459),
+}
+FACE_UNITS_KEY = "face_units"
+FACE_UNITS_GAME = "game"
+
+
+def is_face_loc(node_idx, prop):
+    return node_idx in FACE_LOC_NODES and prop == "location"
+
+
+def face_rest(arm, node_idx):
+    """Posizione a riposo (X, Y, Z) di NodeN rispetto al padre, in unita' di gioco: letta dal rig,
+    altrimenti (osso mancante o misure fuori scala) quella dello scheletro standard."""
+    try:
+        b = arm.data.bones.get(f"Node{node_idx}") if arm is not None and arm.type == 'ARMATURE' else None
+        if b is not None and b.parent is not None:
+            d = b.head_local - b.parent.head_local
+            if 1.0 < d.length < 40.0:
+                return (float(d.x), float(d.y), float(d.z))
+    except Exception:
+        pass
+    return FACE_REST_STD[node_idx]
+
+
+def action_face_game(action):
+    """True se l'action usa le location facciali in unita' di gioco (formato nuovo)."""
+    try:
+        return action is not None and action.get(FACE_UNITS_KEY) == FACE_UNITS_GAME
+    except Exception:
+        return False
+
+
+def mark_face_game(action):
+    if action is not None:
+        action[FACE_UNITS_KEY] = FACE_UNITS_GAME
+
+
+def face_decode(node_idx, idx, raw_or_float, is_float, rest):
+    """Valore del file -> valore Blender (formato nuovo). rest = face_rest(...)."""
+    game = float(raw_or_float) if is_float else raw_or_float / FACE_LOC_DIV
+    return game - rest[idx]
+
+
+def face_tangent_decode(c, is_float):
+    """Tangente del file (per frame) -> pendenza Blender (unita' per frame)."""
+    return float(c) if is_float else c / FACE_LOC_DIV
+
+
+def face_encode(idx, value, is_float, rest):
+    """Valore Blender (formato nuovo) -> valore del file (float o int16 non ancora arrotondato)."""
+    game = value + rest[idx]
+    return game if is_float else game * FACE_LOC_DIV
+
 
 class EXPORT_OT_capcom_mot_v2(bpy.types.Operator, ExportHelper):
     bl_idname = "export_anim.capcom_mot_v2"
@@ -383,7 +456,10 @@ class EXPORT_OT_capcom_mot_v2(bpy.types.Operator, ExportHelper):
                 # Le location facciali (Node23-27) usano FACE_PRECISION,
                 # ma Node24/26 usano face_precision_alt (512.0) invece di
                 # face_precision (256.0) usato da Node23/25/27.
-                if prop == "location" and 23 <= node_idx <= 27:
+                face_game = is_face_loc(node_idx, prop) and action_face_game(action)
+                if face_game:
+                    precision = FACE_LOC_DIV          # formato nuovo: raw = (valore + riposo) * 16
+                elif prop == "location" and 23 <= node_idx <= 27:
                     precision = face_precision_alt if node_idx in (24, 26) else face_precision
                 
                 # Costruisci il data path
@@ -426,10 +502,12 @@ class EXPORT_OT_capcom_mot_v2(bpy.types.Operator, ExportHelper):
                         # usano segno invertito, coerente con l'importer che
                         # legge con div=-precision (es. -256, -512).
                         is_facial_location = (23 <= node_idx <= 27) and prop == "location"
-                        export_mult = -1.0 if is_facial_location else 1.0
+                        export_mult = -1.0 if (is_facial_location and not face_game) else 1.0
                         
                         # Offset HD: solo Node2.LOC_Y (axis==1) nei modelli HD
                         export_offset = value_offset_per_axis.get(axis, 0.0) if prop == "location" else 0.0
+                        if face_game:
+                            export_offset = face_rest(arm, node_idx)[axis]   # torna alla posizione assoluta
                         
                         track_data = self.create_track(track_id, format_type, keyframes_to_export, precision, frame_start, frame_end, value_offset=export_offset, value_mult=export_mult)
                         if track_data:

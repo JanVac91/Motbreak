@@ -52,6 +52,15 @@ Cosa fa (tutto in Blender, in background)
  10. capi trasparenti (opacita' 0-100) e ciglia: due texture per outfit in tutto. Le ciglia stanno nell'atlas
      del corpo, i capi trasparenti in quello dei vestiti; l'alpha c'e' solo li' e le loro mesh hanno un
      materiale "_trasp" che usa la stessa immagine (come in 3ds Max). Mesh trasparenti in fondo all'elenco.
+ 12. per ogni capo dell'outfit: "Parti" (occhiali e simili che non vengono riconosciuti da soli): elenco dei
+     materiali e dei pezzi staccati del capo, con una miniatura che li evidenzia; per ognuno normale / lente
+     (trasparente, opacita' scelta) / togli. La prima volta legge i pezzi di tutti i capi con Blender.
+ 13. per ogni capo dell'outfit: "Gambe sep." (pantaloni larghi): sotto il cavallo ogni gamba del pantalone segue
+     solo la sua gamba (senza, la stoffa interna prende peso anche dall'altra e si tende tra le gambe).
+ 14. per ogni outfit: "Forma corpo..." (pettorali, bacino, cosce, stinchi, labbro superiore e inferiore): scala,
+     rotazione e posizione attorno all'osso DAZ prima della conversione, vestiti compresi; coppie a specchio.
+ 15. Mani (scheda personaggio, tutti gli outfit): dita distese (0%) ... pugno serrato (100%), oppure come in DAZ.
+ 16. Capelli: texture standard (incorporata) al posto di quelle DAZ, ripetuta a specchio N volte; poi si colora.
 """
 import json
 import math
@@ -64,7 +73,7 @@ import sys
 import time
 import zlib
 
-__version__ = "3.2.1"
+__version__ = "3.7.0"
 TAG = "DAZ2OB "
 
 # ------------------------------------------------------------------------------------------------
@@ -678,6 +687,110 @@ def apply_face_expression(np, o, fx):
     me.vertices.foreach_set("co", co.ravel())
     me.update()
     return True
+
+
+# Forma del corpo per outfit: ossa DAZ (senza l/r) di ogni gruppo; coppia = sinistra e destra a specchio
+SHAPE_GROUPS = [("pect", "Pettorali", ("Pectoral",), True, ("s", "r", "p")),
+                ("pelvis", "Bacino", ("pelvis",), False, ("s",)),
+                ("thigh", "Cosce", ("ThighBend", "ThighTwist"), True, ("s", "r", "p")),
+                ("shin", "Stinchi", ("Shin",), True, ("s", "r", "p")),
+                ("lipu", "Labbro superiore", ("LipUpperMiddle", "*LipUpperInner", "*LipUpperOuter"), False, ("s", "r", "p")),
+                ("lipl", "Labbro inferiore", ("LipLowerMiddle", "*LipLowerInner", "*LipLowerOuter"), False, ("s", "r", "p"))]
+SHAPE_KEYS = ("s", "rx", "ry", "rz", "px", "py", "pz")
+SHAPE_PIVOTS = {}        # attributo -> perno (osso DAZ dopo l'adattamento, cm OB)
+
+
+def shape_bone_sets():
+    """attributo ("sh_pect_l", "sh_pelvis", ...) -> nomi delle ossa DAZ."""
+    out = {}
+    for k, _lab, bones, pair, _what in SHAPE_GROUPS:
+        if pair:
+            for side in ("l", "r"):
+                out["sh_%s_%s" % (k, side)] = [side + b for b in bones]
+        else:
+            names = []
+            for b in bones:
+                names += ["l" + b[1:], "r" + b[1:]] if b.startswith("*") else [b]
+            out["sh_" + k] = names
+    return out
+
+
+def shape_fields(np, objs, arm):
+    """Peso di ogni vertice sulle ossa di ogni gruppo (solo le ossa del gruppo, non i figli), salvato come attributo
+    della mesh (sopravvive a riduzioni e separazioni). Restituisce i perni nel mondo Blender (posa attuale)."""
+    sets = shape_bone_sets()
+    mw = arm.matrix_world
+    heads = {}
+    for at, names in sets.items():
+        hs = [(mw @ arm.pose.bones[n].head)[:] for n in names if n in arm.pose.bones]
+        if hs:
+            heads[at] = (np.array(hs).mean(0), [n for n in names if n in arm.pose.bones][0])
+    for o in objs:
+        me = o.data
+        nv = len(me.vertices)
+        gi = {g.name: g.index for g in o.vertex_groups}
+        for at, names in sets.items():
+            idx = {gi[n] for n in names if n in gi}
+            a = np.zeros(nv, np.float32)
+            if idx:
+                for v in me.vertices:
+                    for g in v.groups:
+                        if g.group in idx:
+                            a[v.index] += g.weight
+            if at in me.attributes:
+                me.attributes.remove(me.attributes[at])
+            me.attributes.new(at, 'FLOAT', 'POINT').data.foreach_set("value", np.clip(a, 0, 1))
+    return heads
+
+
+def shape_active(shape):
+    out = {}
+    for k, _lab, _b, _pair, _what in SHAPE_GROUPS:
+        v = (shape or {}).get(k) or {}
+        v = {kk: float(v.get(kk, 100.0 if kk == "s" else 0.0)) for kk in SHAPE_KEYS}
+        if abs(v["s"] - 100.0) > 0.05 or any(abs(v[kk]) > 1e-3 for kk in SHAPE_KEYS[1:]):
+            out[k] = v
+    return out
+
+
+def apply_body_shape(np, o, shape):
+    """Forma del corpo di questo outfit: per ogni gruppo scala (%), rotazione (gradi) e spostamento (cm) attorno
+    all'osso DAZ, pesati con il peso del vertice su quell'osso. Assi Outbreak: X verso la sinistra del personaggio,
+    Y su, Z avanti. Lato destro a specchio."""
+    from mathutils import Euler
+    act = shape_active(shape)
+    me = o.data
+    if not act or not len(me.vertices):
+        return False
+    co = np.zeros(len(me.vertices) * 3)
+    me.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+    done = False
+    for k, _lab, _b, pair, _what in SHAPE_GROUPS:
+        v = act.get(k)
+        if v is None:
+            continue
+        for at, mir in (((("sh_%s_l" % k), 1.0), ("sh_%s_r" % k, -1.0)) if pair else (("sh_" + k, 1.0),)):
+            a_ = me.attributes.get(at)
+            if a_ is None or at not in SHAPE_PIVOTS:
+                continue
+            w = np.zeros(len(me.vertices), np.float32)
+            a_.data.foreach_get("value", w)
+            sel = w > 1e-4
+            if not sel.any():
+                continue
+            piv = SHAPE_PIVOTS[at]
+            R = np.array(Euler((math.radians(v["rx"]), math.radians(v["ry"] * mir), math.radians(v["rz"] * mir)),
+                               'XYZ').to_matrix())
+            t = np.array([v["px"] * mir, v["py"], v["pz"]])
+            p = co[sel] - piv
+            q = (p * (v["s"] / 100.0)) @ R.T + piv + t
+            co[sel] += (q - co[sel]) * w[sel, None]
+            done = True
+    if done:
+        me.vertices.foreach_set("co", co.ravel())
+        me.update()
+    return done
 
 
 def apply_armature(bpy, objs):
@@ -2455,6 +2568,66 @@ def weights_from_body(np, g, srcs, near=1.5, far=6.0):
     return n
 
 
+LEG_SWAP = (("Node4", "Node7"), ("Node5", "Node8"), ("Node6", "Node9"))
+
+
+def separate_legs(np, g, P=None):
+    """Pantaloni larghi: sotto il cavallo ogni vertice segue solo la sua gamba. Il cavallo e' l'altezza piu' alta
+    a cui la stoffa sotto si divide in due pezzi (uno per gamba); il peso finito sull'altra gamba (preso dalla
+    pelle vicina o da DAZ) passa all'osso uguale della propria gamba (ginocchio dx -> ginocchio sx...).
+    -> (vertici sistemati, altezza del cavallo) oppure (0, None) se il capo non ha due gambe separate."""
+    me = g.data
+    nv = len(me.vertices)
+    if P is None:
+        P = np.zeros(nv * 3)
+        me.vertices.foreach_get("co", P)
+        P = P.reshape(-1, 3)
+    polys = [list(p.vertices) for p in me.polygons]
+    found = None
+    for cut in np.arange(SKEL["Node4"][1] - 2.0, 45.0, -2.0):
+        below = P[:, 1] < cut
+        par = np.arange(nv)
+
+        def root(a):
+            while par[a] != a:
+                par[a] = par[par[a]]
+                a = par[a]
+            return a
+        for vs in polys:
+            if all(below[v] for v in vs):
+                r0 = root(vs[0])
+                for v in vs[1:]:
+                    par[root(v)] = r0
+        idx = np.nonzero(below)[0]
+        if len(idx) < 20:
+            break
+        roots = np.array([root(i) for i in idx])
+        ids, cnt = np.unique(roots, return_counts=True)
+        big = ids[cnt >= 0.15 * len(idx)]
+        if len(big) >= 2:
+            mx = {b: float(P[idx[roots == b], 0].mean()) for b in big}
+            if any(v > 0 for v in mx.values()) and any(v < 0 for v in mx.values()):
+                found = (cut, idx, roots, mx)
+                break
+    if found is None:
+        return 0, None
+    cut, idx, roots, mx = found
+    W = get_node_weights(np, g)
+    col = {n: BONE_ORDER.index(n) for pair in LEG_SWAP for n in pair}
+    n = 0
+    for b in np.unique(roots):
+        sel = idx[roots == b]
+        left = (mx[b] if b in mx else float(P[sel, 0].mean())) > 0      # +X = lato sinistro del personaggio
+        for a, c in LEG_SWAP:
+            own, other = (a, c) if left else (c, a)
+            moved = W[sel, col[other]] > 1e-4
+            n += int(moved.sum())
+            W[sel, col[own]] += W[sel, col[other]]
+            W[sel, col[other]] = 0.0
+    set_node_groups(np, g, limit4(np, W))
+    return n, float(cut)
+
+
 def skin_vs_garments(np, body, garments, margin=0.3, room=None):
     """Pelle e vestiti: -> (facce del corpo del tutto coperte, vertici spinti dentro).
     Coperto = un capo davanti alla pelle (entro 4 cm) oppure la pelle che esce dal capo (fino a 3 cm).
@@ -2517,6 +2690,44 @@ def garment_depth(np, g, parts):
         loc, nrm, fi, dist = bvh.find_nearest(vs[i].co, 30.0)
         d.append(dist if loc is not None else 30.0)
     return float(np.mean(d)) if d else 0.0
+
+
+def under_near_mask(np, obj, outers, dist):
+    """Facce di un capo interno che stanno SOTTO un capo esterno a meno di dist cm dalla sua superficie (es. la
+    cintura dei pantaloni sotto il bordo della giacca): con pochi poligoni le due superfici si incrocerebbero
+    (sfarfallio). Sotto = vicino al capo esterno e, lungo la normale della faccia, il capo esterno e' li' davanti
+    (cosi' i pantaloni appena sotto l'orlo della giacca, che si vedono, restano)."""
+    from mathutils import Vector
+    me = obj.data
+    nf = len(me.polygons)
+    mask = np.zeros(nf, bool)
+    if dist <= 0 or not nf:
+        return mask
+    bvh, _ = _bvh_of(outers)
+    if bvh is None:
+        return mask
+    co = np.zeros(len(me.vertices) * 3)
+    me.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+    vd = np.full(len(co), 1e9)
+    for i, p in enumerate(co):
+        loc, _n, _i, d = bvh.find_nearest(Vector(tuple(p)), dist + 0.5)
+        if loc is not None:
+            vd[i] = d
+    for f in me.polygons:
+        vs = list(f.vertices)
+        if vd[vs].max() > dist + 0.5:
+            continue
+        c = Vector(tuple(co[vs].mean(0)))
+        n = f.normal
+        hit = False
+        for sgn in (1.0, -1.0):
+            loc, _n, _i, d = bvh.ray_cast(c - n * (0.05 * sgn), n * sgn, dist + 1.5)
+            if loc is not None:
+                hit = True
+                break
+        mask[f.index] = hit
+    return mask
 
 
 def skin_cull_mask(np, obj, cutters, zones=None, margin=3.0):
@@ -3137,14 +3348,97 @@ def flatten_feet(bpy, arm, body=None, ankle_deg=0.0, toes_deg=0.0):
         log("scarpe chiuse: ritocco a mano caviglia %+.0f, dita e metatarso %+.0f gradi" % (ankle_deg, toes_deg))
 
 
+HAND_CURL = {1: 80.0, 2: 95.0, 3: 65.0}            # gradi a mano serrata (100%), falange 1, 2, 3
+THUMB_CURL = {1: 20.0, 2: 35.0, 3: 50.0}
+
+
+def pose_hands(bpy, arm, amt):
+    """Mani per tutti gli outfit: dita distese (0%) ... pugno serrato (100%). Rotazioni delle dita azzerate, poi
+    ogni dito si piega a cerniera verso il palmo (asse = direzione della prima falange x normale del palmo)."""
+    from mathutils import Matrix, Quaternion
+    pb = arm.pose.bones
+    mw = arm.matrix_world
+    k = max(0.0, min(100.0, float(amt))) / 100.0
+    done = 0
+    for side in ("l", "r"):
+        fingers = [f for f in ("Thumb", "Index", "Mid", "Ring", "Pinky") if side + f + "1" in pb]
+        for f in fingers:
+            for i in (1, 2, 3):
+                b = pb.get("%s%s%d" % (side, f, i))
+                if b is not None:
+                    b.rotation_quaternion = Quaternion((1.0, 0.0, 0.0, 0.0))
+                    b.rotation_euler = (0.0, 0.0, 0.0)
+                    b.rotation_axis_angle = (0.0, 0.0, 1.0, 0.0)
+        bpy.context.view_layer.update()
+        if k <= 0 or side + "Hand" not in pb or side + "Index1" not in pb or side + "Pinky1" not in pb:
+            continue
+        # normale del palmo: dal dorso verso il palmo, dai vertici? piu' semplice: perpendicolare al piano mano
+        hand = pb[side + "Hand"]
+        h0 = mw @ hand.head
+        i1, p1 = mw @ pb[side + "Index1"].head, mw @ pb[side + "Pinky1"].head
+        mid = mw @ pb[side + "Mid1"].head if side + "Mid1" in pb else (i1 + p1) * 0.5
+        across = (i1 - p1).normalized()
+        along = (mid - h0).normalized()
+        n = along.cross(across).normalized()
+        if side == "r":
+            n = -n
+        # deve guardare dalla parte del pollice piegato (palmo): verso cui sta la punta del pollice rispetto al dorso
+        if side + "Thumb3" in pb:
+            tt = mw @ pb[side + "Thumb3"].head
+            if (tt - h0).dot(n) < 0 and abs((tt - h0).dot(n)) > 0.2:
+                n = -n
+        for f in fingers:
+            first = pb["%s%s1" % (side, f)]
+            # le code delle ossa importate da FBX non puntano per forza lungo il dito: si usano le teste
+            nxt = pb.get("%s%s2" % (side, f))
+            if nxt is None:
+                continue
+            last = pb.get("%s%s3" % (side, f)) or nxt
+            d = ((mw @ nxt.head) - (mw @ first.head)).normalized()
+            if f == "Thumb":
+                nn = (n + (p1 - i1).normalized() * 0.8).normalized()       # il pollice va sopra le dita
+                curl = THUMB_CURL
+            else:
+                nn = n
+                curl = HAND_CURL
+            axis = d.cross(nn)
+            if axis.length < 1e-6:
+                continue
+            axis.normalize()
+            # verso giusto provato sul dito stesso (le ossa importate da FBX possono avere assi capovolti)
+            tip0 = mw @ last.head
+            m0 = first.matrix.copy()
+            h = mw @ first.head
+            R = Matrix.Translation(h) @ Quaternion(axis, math.radians(10)).to_matrix().to_4x4() @ Matrix.Translation(-h)
+            first.matrix = mw.inverted() @ R @ mw @ first.matrix
+            bpy.context.view_layer.update()
+            sgn = 1.0 if ((mw @ last.head) - tip0).dot(nn) >= 0 else -1.0
+            first.matrix = m0
+            bpy.context.view_layer.update()
+            for i in (1, 2, 3):
+                b = pb.get("%s%s%d" % (side, f, i))
+                if b is None:
+                    continue
+                q = Quaternion(axis, math.radians(curl[i] * k * sgn))
+                h = mw @ b.head
+                R = Matrix.Translation(h) @ q.to_matrix().to_4x4() @ Matrix.Translation(-h)
+                b.matrix = mw.inverted() @ R @ mw @ b.matrix
+                bpy.context.view_layer.update()
+                done += 1
+    log("mani: chiuse al %d%% (%d falangi piegate)" % (round(k * 100), done))
+
+
 def prepare(bpy, np, arm, body, garments, brow_side=0.3, joint_smooth=1.0, shoulder_lift=0.0, arms_on_bones=False,
-            rigid=(), face=None, flat_feet=False, feet_adj=(0.0, 0.0)):
+            rigid=(), face=None, flat_feet=False, feet_adj=(0.0, 0.0), hands=None):
     if flat_feet:
         flatten_feet(bpy, arm, body, float(feet_adj[0]), float(feet_adj[1]))
+    if hands is not None:
+        pose_hands(bpy, arm, hands)
     tpose(bpy, arm, shoulder_lift)
     face_expression(bpy, arm, face)              # (solo per chi la chiede qui; gli outfit la applicano dopo)
     fxv = face_expression_fields(np, body, arm)
     keep = [body] + list(garments)
+    sh_heads = shape_fields(np, keep, arm)
     apply_armature(bpy, keep)
     mw = arm.matrix_world
     J = {}
@@ -3175,6 +3469,12 @@ def prepare(bpy, np, arm, body, garments, brow_side=0.3, joint_smooth=1.0, shoul
             log("%s: %d vertici senza pesi -> presi dal corpo" % (clean_name(o.name), int(E.sum())))
     fit, info, JJ = fit_transforms(np, J, float(PB[:, 1].min()), arms_on_bones)
     log("adattamento allo scheletro Outbreak: " + info)
+    SHAPE_PIVOTS.clear()
+    for at, (h, bn) in sh_heads.items():                # perni della forma del corpo, adattati come le ossa
+        w1 = np.zeros((1, len(BONE_ORDER)), np.float32)
+        for n_, q_ in table.get(bn) or [("Node3", 1.0)]:
+            w1[0, BONE_ORDER.index(n_)] += q_
+        SHAPE_PIVOTS[at] = fit(bl_to_ob(np, np.array([h])), w1)[0]
     rigid_names = {o.name for o in rigid}
     PB2 = fit(PB, WB) if rigid_names else None
     for o in keep:
@@ -4012,6 +4312,174 @@ def hair_median(np, TEX, masks):
     return float(np.median(np.concatenate(vals))) if vals else 0.5
 
 
+# texture standard dei capelli (ciocche verticali, si ripete): base per tutte le capigliature, poi si colora
+HAIR_STD_JPG = """
+/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8Q
+EBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAD/AKYDASIAAhEB
+AxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS
+0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKz
+tLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgEC
+BAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpj
+ZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6
+/9oADAMBAAIRAxEAPwD86rFHubgy3HztI2fm6k11NvayxxK8TDapwOeVqqmkYRCyMSmDuU9u2f1/OtGym2B7dhw/tXFOV9UdkY2epl+KNKHkx6hDCAv/
+AC02jjPqPTIz+I96z9KvGtmUSAmJjtfPUKevFdpAySEWcoTbIMYI+VvY1zPiHRW0yMajp6GS0Jw6t96M5xg+1VCSfuyHKnb3okGq2P2NopY/nikBQN7d
+v0xUlojzWwuIZld4jgowyCewPuR0NWbCRL7SWgcBtn3QTyvcfjWdaONK1guuRGxAcHgYNO/Qm1ncXW7KJJIrmaN4xNzkckH3qqth5siW8ucvwjZ4PpzX
+daxp8N/4dlcDLwMJBtHbof51x9hJs/dyKZIWYA4HKNnhhShK8RzhZ+pat4ri2lFvexsVVgBxgg1R1PTFt7w/KYyRuXb0+lddZWzzSrHdfOdoXeOSwB4P
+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
+"""
+_HAIR_STD = {}
+
+
+def hair_std_image():
+    """La texture standard dei capelli come array (h, w, 3) uint8 (letta una volta sola)."""
+    if "img" not in _HAIR_STD:
+        import base64
+        import tempfile
+        fd, tmp = tempfile.mkstemp(suffix=".jpg")
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(base64.b64decode("".join(HAIR_STD_JPG.split())))
+        try:
+            _HAIR_STD["img"] = read_png_rgb(tmp)
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    return _HAIR_STD["img"]
+
+
+def hair_std_tiled(np, shape, reps=4.0):
+    """Texture standard ripetuta su una texture (h, w): reps volte in larghezza, proporzioni mantenute."""
+    src = hair_std_image()
+    sh, sw = src.shape[:2]
+    h, w = shape[:2]
+    tw = max(4.0, w / max(0.5, float(reps)))          # larghezza di una ripetizione in pixel
+    th = tw * sh / sw
+    xs = ((np.arange(w) / tw) * sw).astype(np.int64) % (2 * sw)
+    ys = ((np.arange(h) / th) * sh).astype(np.int64) % (2 * sh)
+    xs = np.where(xs >= sw, 2 * sw - 1 - xs, xs)          # a specchio: niente righe dove si ripete
+    ys = np.where(ys >= sh, 2 * sh - 1 - ys, ys)
+    return src[ys[:, None], xs[None, :]]
+
+
 def hair_textures(np, cfg, TEX, FT, UV=None):
     """Texture dei capelli con la texture sostitutiva (sulla principale) e il colore scelto (su TUTTE le texture,
     con la stessa luminosita' media, calcolata solo sui pixel usati dalle ciocche)."""
@@ -4019,6 +4487,11 @@ def hair_textures(np, cfg, TEX, FT, UV=None):
     if not TEX:
         return TEX
     main = int(np.bincount(np.asarray(FT, int), minlength=len(TEX)).argmax())
+    if cfg.get("std", True) and not cfg.get("tex"):
+        try:                                           # texture standard al posto di quelle DAZ (tutte)
+            TEX = [hair_std_tiled(np, t.shape, cfg.get("std_rep", 4)) for t in TEX]
+        except Exception as e:
+            warn("texture standard dei capelli non creata (%s)" % e)
     if cfg.get("tex"):
         try:
             TEX[main] = read_png_rgb(cfg["tex"])
@@ -4095,6 +4568,160 @@ def lens_materials(o):
     if np.isin(pm, list(out)).all():
         return {}
     return out
+
+
+PART_MODES = ("normale", "lente", "togli")
+MAX_PIECES = 30                                       # pezzi staccati elencati nella finestra "Parti"
+
+
+def garment_pieces(np, o):
+    """Pezzi staccati di un capo, dal piu' grande. -> (pezzo di ogni poligono, [triangoli di ogni pezzo]).
+    L'ordine dipende solo dalla mesh dell'FBX: e' lo stesso nella finestra e nella conversione."""
+    me = o.data
+    npoly = len(me.polygons)
+    if not npoly:
+        return np.zeros(0, int), []
+    comp = mesh_components(np, o)
+    ls = np.zeros(npoly, int)
+    me.polygons.foreach_get("loop_start", ls)
+    lv = np.zeros(len(me.loops), int)
+    me.loops.foreach_get("vertex_index", lv)
+    pc = comp[lv[ls]]
+    ntv = np.zeros(npoly, int)
+    me.polygons.foreach_get("loop_total", ntv)
+    tri = ntv - 2
+    ncomp = int(pc.max()) + 1
+    size = np.bincount(pc, weights=tri, minlength=ncomp)
+    first = np.full(ncomp, npoly)
+    np.minimum.at(first, pc, np.arange(npoly))
+    order = sorted(range(ncomp), key=lambda c: (-size[c], first[c]))
+    rank = np.zeros(ncomp, int)
+    rank[order] = np.arange(ncomp)
+    return rank[pc], [int(size[c]) for c in order]
+
+
+def part_masks(np, o, cfg, lm):
+    """Scelte della finestra "Parti" per un capo -> (maschera lenti, maschera da togliere, opacita' lenti).
+    cfg: {"m:<materiale>": modo, "p:<n>": modo, "_faces": poligoni alla lettura, "_opacity": %};
+    modo: normale / lente / togli. Senza scelta vale il riconoscimento automatico (lm = lens_materials)."""
+    me = o.data
+    npoly = len(me.polygons)
+    pm = poly_mats(np, me)
+    names = [m.name if m else "" for m in me.materials]
+    lens = np.isin(pm, list(lm)) if lm else np.zeros(npoly, bool)
+    rem = np.zeros(npoly, bool)
+    manual_lens = False
+    for i, nm in enumerate(names):
+        mode = cfg.get("m:" + nm)
+        if mode is None:
+            continue
+        sel = pm == i
+        lens[sel] = mode == "lente"
+        rem[sel] = mode == "togli"
+        manual_lens |= mode == "lente"
+    pk = [k for k in cfg if k.startswith("p:")]
+    if pk:
+        if cfg.get("_faces") not in (None, npoly):
+            warn("%s: la mesh e' cambiata dall'ultima lettura dei pezzi: scelte sui pezzi ignorate "
+                 "(riapri 'Parti')" % clean_name(o.name))
+        else:
+            piece, _ = garment_pieces(np, o)
+            for k in pk:
+                try:
+                    sel = piece == int(k[2:])
+                except ValueError:
+                    continue
+                mode = cfg[k]
+                lens[sel] = mode == "lente"
+                rem[sel] = mode == "togli"
+                manual_lens |= mode == "lente"
+    lens &= ~rem
+    opa = min(lm.values()) if lm else 0.35
+    if manual_lens or cfg.get("_opacity") is not None:
+        opa = float(cfg.get("_opacity", 35)) / 100.0
+    return lens, rem, max(0.15, min(1.0, opa))
+
+
+def parts_scan(fbx, outdir):
+    """Per la finestra "Parti": materiali e pezzi staccati di ogni capo, con una miniatura (davanti e di lato)
+    in cui la parte e' evidenziata in arancione. -> parts.json"""
+    import bpy
+    import numpy as np
+    os.makedirs(outdir, exist_ok=True)
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    log("leggo %s" % os.path.basename(fbx))
+    bpy.ops.import_scene.fbx(filepath=fbx)
+    arm, body, lashes, others = find_scene_parts(bpy)
+    W, H = 64, 84
+    res = {}
+    for gi, (nm, o) in enumerate(garment_names(others).items()):
+        me = o.data
+        npoly = len(me.polygons)
+        if not npoly:
+            continue
+        P = bl_to_ob(np, world_coords(np, o))
+        tris, tpoly = [], []
+        for p in me.polygons:
+            vs = list(p.vertices)
+            for j in range(1, len(vs) - 1):
+                tris.append((vs[0], vs[j], vs[j + 1]))
+                tpoly.append(p.index)
+        F = np.array(tris, int).reshape(-1, 3)
+        tpoly = np.array(tpoly, int)
+        pm = poly_mats(np, me)
+        piece, sizes = garment_pieces(np, o)
+        lm = lens_materials(o)
+        views = [P, np.c_[P[:, 2], P[:, 1], -P[:, 0]]]          # davanti, di lato
+        rng = np.random.default_rng(0)
+
+        def sub(idx, k):
+            return idx if len(idx) <= k else np.sort(rng.choice(idx, k, replace=False))
+        allt = sub(np.arange(len(F)), 3000)
+        def frame_of(Q):
+            # riquadro con le proporzioni della miniatura, centrato sul capo (raster parte dal basso)
+            lo, hi = Q.min(0), Q.max(0)
+            c, ext = (lo + hi) / 2, np.maximum(hi - lo, 1e-3) * 1.08
+            ext[1] = max(ext[1], ext[0] * (H - 10) / (W - 8))
+            ext[0] = max(ext[0], ext[1] * (W - 8) / (H - 10))
+            return np.array([c - ext / 2, c + ext / 2])
+        mids = [frame_of(Q) for Q in views]
+        bases = []
+        for Q, md in zip(views, mids):
+            bases.append(raster(np, Q, F[allt], W, H, None, mid=md))
+
+        def thumb(tsel, tag):
+            t = sub(np.nonzero(tsel)[0], 1500)
+            imgs = []
+            for Q, b, md in zip(views, bases, mids):
+                Qz = Q.copy()
+                Qz[:, 2] += 0.3                                  # davanti al capo nello z-buffer
+                imgs.append(raster(np, Qz, F[t], W, H, b, mid=md, color=(255, 140, 40)))
+            f = os.path.join(outdir, "p%03d_%s.png" % (gi, tag))
+            write_png(f, np.concatenate([imgs[0], np.full((H, 2, 3), 20, np.uint8), imgs[1]], axis=1))
+            return f
+        mats = []
+        tri_mat = pm[tpoly]
+        for i, m in enumerate(me.materials):
+            n_t = int((tri_mat == i).sum())
+            if not n_t:
+                continue
+            mats.append({"name": m.name if m else "", "tris": n_t, "auto_lens": i in lm,
+                         "thumb": thumb(tri_mat == i, "m%d" % i) if len(me.materials) > 1 else ""})
+        tri_piece = piece[tpoly]
+        pieces = []
+        if len(sizes) > 1:
+            for k in range(min(len(sizes), MAX_PIECES)):
+                sel = tri_piece == k
+                pmats = sorted({mats_i for mats_i in pm[piece == k]})
+                pieces.append({"index": k, "tris": int(sizes[k]),
+                               "mats": [me.materials[i].name for i in pmats if i < len(me.materials) and me.materials[i]],
+                               "thumb": thumb(sel, "p%d" % k)})
+        res[nm] = {"faces": npoly, "materials": mats, "pieces": pieces, "n_pieces": len(sizes),
+                   "more_tris": int(sum(sizes[MAX_PIECES:]))}
+        log("parti: %s (%d materiali, %d pezzi)" % (nm, len(mats), len(sizes)))
+    with open(os.path.join(outdir, "parts.json"), "w", encoding="utf-8") as fh:
+        json.dump(res, fh, indent=1, ensure_ascii=False)
+    log("parti pronte: %d capi" % len(res))
 
 
 def follow_skin(np, P, PB, PB2, radius=3.0):
@@ -5065,7 +5692,7 @@ def _convert_base(job):
             float(job.get("brow_side", 0.3)),
             float(job.get("joint_smooth", 1.0)), float(job.get("shoulder_lift", 8.0)),
             bool(job.get("arms_p06", True)), [garments[g] for g in rigid_garments(job) if g in garments],
-            None, bool(job.get("_flat_feet")), job.get("_feet_adj") or (0.0, 0.0))
+            None, bool(job.get("_flat_feet")), job.get("_feet_adj") or (0.0, 0.0), job.get("hands"))
     log("altezza del corpo adattato: %.1f cm" % max(v.co.y for v in body.data.vertices))
     lashes_base = None
     if keep_lashes:
@@ -5334,10 +5961,11 @@ def _convert_outfit(ctx, of, export=True):
         bodyp = [o for o in (parts.get("body"), parts.get("face")) if o is not None]
         # anteprima: se nulla dei capi e' cambiato (si sono toccati solo capelli, colori, corpo...) si riusano
         # i capi finiti e il loro atlas dell'aggiornamento precedente
-        keyA = json.dumps([oname, glist, [int(a) for a in alloc], of.get("lenses"), {g: (styles.get(g) or {}).get("tex")
+        keyA = json.dumps([oname, glist, [int(a) for a in alloc], of.get("lenses"), of.get("parts"), of.get("split_legs"), {g: (styles.get(g) or {}).get("tex")
                            for g in glist}, of.get("adjust"), bool(job.get("weights_from_body", True)),
                            rigid_garments(job), of.get("rigid"), of.get("rigid_bone"), transp, of.get("layers"),
-                           sorted(no_cull), cull_margins(of), margin, int(job.get("atlas_outfit", 256)), tp, list(SPECKS)],
+                           sorted(no_cull), cull_margins(of), margin, int(job.get("atlas_outfit", 256)), tp, list(SPECKS),
+                           of.get("layer_gap", 6.0), shape_active(of.get("shape"))],
                           sort_keys=True, default=str)
         hitA = (not export and pc.get("A_key") == keyA and
                 all(o_.name in bpy.data.objects for o_ in pc["A"]["objs"]))
@@ -5353,7 +5981,8 @@ def _convert_outfit(ctx, of, export=True):
             log("  capi uguali all'aggiornamento di prima: riusati (%s)" % ", ".join(glist))
         for g, src, tg, q in ([] if hitA else zip(glist, srcs, alloc, shares)):
             lmode = (of.get("lenses") or {}).get(g, "trasparenti")
-            ck = (g, int(tg), lmode)
+            pcfg = (of.get("parts") or {}).get(g) or {}
+            ck = (g, int(tg), lmode, json.dumps(pcfg, sort_keys=True))
             hit = gcache.get(ck)
             if hit is not None and hit[0].name in bpy.data.objects:
                 c = duplicate(bpy, hit[0], "_g_" + safe_name(g))
@@ -5363,19 +5992,26 @@ def _convert_outfit(ctx, of, export=True):
                 c = duplicate(bpy, src, "_g_" + safe_name(g))
                 lc = None
                 lm = lens_materials(c)
-                if lm and lmode != "opache":
-                    isl = np.isin(poly_mats(np, c.data), list(lm))
-                    if lmode == "trasparenti" and isl.any():
-                        lc = duplicate(bpy, c, "_lenti_" + safe_name(g))
-                        delete_faces(bpy, np, lc, ~isl)
-                        nl0 = tri_count(lc)
-                        decimate_object(bpy, lc, max(40, min(nl0, int(tg * 0.15))))
-                        lc["_opacity"] = max(0.15, min(1.0, min(lm.values())))
-                        lc["_opaque"] = False
-                        log("  %s: lenti trasparenti al %d%% (%d -> %d triangoli)" % (g, 100 * lc["_opacity"], nl0, tri_count(lc)))
-                    n_l = delete_faces(bpy, np, c, isl)
-                    if lmode == "togli":
-                        log("  %s: lenti tolte (%d facce)" % (g, n_l))
+                isl, rem, opa = part_masks(np, c, pcfg, lm)
+                if (rem | (isl if lmode != "opache" else rem)).all():
+                    warn("%s: le scelte di 'Parti' toglierebbero tutto il capo: le ignoro (togli il capo "
+                         "dall'outfit, se non lo vuoi)" % g)
+                    isl, rem, opa = part_masks(np, c, {}, lm)       # solo il riconoscimento automatico
+                if isl.any() and lmode == "trasparenti":
+                    lc = duplicate(bpy, c, "_lenti_" + safe_name(g))
+                    delete_faces(bpy, np, lc, ~isl)
+                    nl0 = tri_count(lc)
+                    decimate_object(bpy, lc, max(40, min(nl0, int(tg * 0.15))))
+                    lc["_opacity"] = opa
+                    lc["_opaque"] = False
+                    log("  %s: lenti trasparenti al %d%% (%d -> %d triangoli)" % (g, 100 * lc["_opacity"], nl0, tri_count(lc)))
+                kill = rem | (isl if lmode != "opache" else np.zeros(len(rem), bool))
+                if kill.any():
+                    delete_faces(bpy, np, c, kill)
+                if rem.any():
+                    log("  %s: parti tolte dalla finestra 'Parti' (%d facce)" % (g, int(rem.sum())))
+                if lmode == "togli" and isl.any():
+                    log("  %s: lenti tolte (%d facce)" % (g, int(isl.sum())))
                 before = tri_count(c)
                 after = decimate_object(bpy, c, tg)
                 transfer_normals(bpy, c, src)
@@ -5403,10 +6039,18 @@ def _convert_outfit(ctx, of, export=True):
             for ob_ in (c, lc):
                 if ob_ is None:
                     continue
+                if g not in rigid_garments(job) and g not in (of.get("rigid") or []):
+                    apply_body_shape(np, ob_, of.get("shape"))      # segue pettorali, cosce... come la pelle
                 adjust_garment(np, ob_, adj)
                 ob_["_adjkey"] = "g:" + g
                 if job.get("weights_from_body", True) and g not in rigid_garments(job):
                     weights_from_body(np, ob_, bodyp)
+                if g in (of.get("split_legs") or []) and g not in rigid_garments(job):
+                    nfix, cut = separate_legs(np, ob_)
+                    if cut is None:
+                        log("  %s: 'Gambe sep.' attivo ma non trovo due gambe separate: pesi lasciati com'erano" % g)
+                    elif ob_ is c:
+                        log("  %s: gambe separate sotto y = %.0f (%d pesi spostati sulla gamba giusta)" % (g, cut, nfix))
                 rb = (of.get("rigid_bone") or {}).get(g)
                 if rb in BONE_ORDER and g in (of.get("rigid") or []):
                     W1 = np.zeros((len(ob_.data.vertices), len(BONE_ORDER)), np.float32)
@@ -5424,6 +6068,7 @@ def _convert_outfit(ctx, of, export=True):
         # strati: dall'interno all'esterno (dalla finestra, o per distanza dalla pelle)
         order = [g for g in (of.get("layers") or []) if g in copies]
         order += sorted([g for g in glist if g not in order], key=lambda g: garment_depth(np, copies[g], parts))
+        gap = max(0.0, min(2.0, float(of.get("layer_gap", 6.0)) / 10.0))    # mm -> cm
         if len(order) > 1 and not hitA:
             log("  strati (dall'interno): %s" % " < ".join(order))
             for i, g in enumerate(order[:-1]):
@@ -5437,6 +6082,12 @@ def _convert_outfit(ctx, of, export=True):
                 cut = 0
                 if cutters:
                     mask = skin_cull_mask(np, copies[g], cutters, None, cull_margins(of))
+                    if g not in no_cull and g not in transp and gap > 0:
+                        near = under_near_mask(np, copies[g], cutters, gap)   # sotto e vicino: perde il capo interno
+                        if (near & ~mask).any():
+                            log("  %s: %d facce sotto i capi esterni a meno di %.0f mm, tolte" % (
+                                g, int((near & ~mask).sum()), gap * 10))
+                        mask |= near
                     if not export and mask.any():
                         removed.append((removed_copy(bpy, np, copies[g], mask, "_tolto_" + safe_name(g)), copies[g]))
                     cut = delete_faces(bpy, np, copies[g], mask)
@@ -5598,7 +6249,7 @@ def _convert_outfit(ctx, of, export=True):
         keyB = None
         if key == "body" and not export and not (hair is not None and scalp_mode(hcfg) == "togli"):
             # corpo dopo pelle spinta, pulizia e riduzione: dipende solo dai capi e da queste impostazioni
-            keyB = json.dumps([keyA, of.get("body_tris"), of.get("cull_body", True), of.get("cull_zones"),
+            keyB = json.dumps([keyA, shape_active(of.get("shape")), of.get("body_tris"), of.get("cull_body", True), of.get("cull_zones"),
                                cull_margins(of), margin, tp], sort_keys=True, default=str)
             if pc.get("B_key") == keyB and all(o_.name in bpy.data.objects for o_ in pc["B"]["objs"]):
                 c = duplicate(bpy, pc["B"]["c"], "_b_body")
@@ -5632,6 +6283,9 @@ def _convert_outfit(ctx, of, export=True):
         else:
             c = duplicate(bpy, src, "_b_" + key)
         temp.append(c)
+        if apply_body_shape(np, c, of.get("shape")) and key == "body":
+            log("  forma del corpo: %s" % ", ".join(lab for k_, lab, _b, _p, _w in SHAPE_GROUPS
+                                                     if k_ in shape_active(of.get("shape"))))
         if job.get("face_expr") and key != "body" and apply_face_expression(np, c, job["face_expr"]) and key == "face":
             log("  espressione neutra: %s" % ", ".join("%s %+.1f mm" % (k_, float(v_)) for k_, v_ in job["face_expr"].items()))
         if key in ("face", "body") and hair is not None and scalp_mode(hcfg) == "togli":
@@ -5727,6 +6381,7 @@ def _convert_outfit(ctx, of, export=True):
                     bpy.data.meshes.remove(d)
         return data
     export_fbx(bpy, oarm, final, out, amb)
+    refresh_fbm(out, log)
     tot = 0
     lines = []
     for o in final:
@@ -5922,6 +6577,8 @@ def main_blender(argv):
     try:
         if argv[0] == "--daz2ob-scan":
             scan(argv[1], argv[2])
+        elif argv[0] == "--daz2ob-parts":
+            parts_scan(argv[1], argv[2])
         elif argv[0] == "--daz2ob-job":
             with open(argv[1], encoding="utf-8") as fh:
                 job = json.load(fh)
@@ -6046,6 +6703,7 @@ VIEWER_HTML = r"""<!doctype html>
     </div>
     <h2>Mostra</h2>
     <div class="row"><input type="checkbox" id="tex" checked><label for="tex">Texture</label></div>
+    <div class="row"><input type="checkbox" id="smooth" checked><label for="smooth">Smooth (spigoli oltre 60&deg; restano duri)</label></div>
     <div class="row"><input type="checkbox" id="wire"><label for="wire">Triangoli (wireframe)</label></div>
     <div class="row"><input type="checkbox" id="removed" checked><label for="removed"><span class="sw" style="background:var(--red)"></span> Parti tolte dalla pulizia</label></div>
     <div class="row"><input type="checkbox" id="bones"><label for="bones">Scheletro</label></div>
@@ -6199,7 +6857,7 @@ const POSES = {
 };
 
 // ------------------------------------------------------------------ scena
-let S = null, version = -1, loading = false, pose = "T-pose", animT = 0, lastPoseKey = "", iso = "";
+let S = null, version = -1, loading = false, pose = "T-pose", animT = 0, lastPoseKey = "", lastSmooth = true, iso = "";
 const cam = { yaw: 0, pitch: 0.08, dist: 330, tx: 0, ty: 88, tz: 0 };
 const VIEWS = { front: [0, 0.08, 330, 0, 88, 0], back: [Math.PI, 0.08, 330, 0, 88, 0], side: [Math.PI / 2, 0.06, 330, 0, 88, 0],
   face: [0.25, 0.05, 55, 0, 160, 2], arm: [0.6, 0.2, 110, 20, 135, 0], hand: [0.35, 0.6, 60, 62, 138, 0], feet: [0.5, 0.35, 85, 0, 12, 2] };
@@ -6243,6 +6901,7 @@ async function loadScene(ver, dir) {
         P0, J, W, P: new Float32Array(P0.length), N: new Float32Array(P0.length),
         bp: gl.createBuffer(), bn: gl.createBuffer(), bu: gl.createBuffer(), bl: null, nl: 0, visible: true };
       gl.bindBuffer(gl.ARRAY_BUFFER, mesh.bu); gl.bufferData(gl.ARRAY_BUFFER, UV, gl.STATIC_DRAW);
+      smoothGroups(mesh);
       // spigoli per il wireframe
       const L = new Uint16Array(n * 2); for (let t = 0; t < n; t += 3) { L.set([t,t+1, t+1,t+2, t+2,t], t * 2); }
       mesh.bl = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mesh.bl);
@@ -6341,6 +7000,21 @@ function liveAdjust() {
   }
   return changed;
 }
+// smooth: angoli nello stesso punto (anche sulle cuciture delle UV) = un gruppo
+function smoothGroups(m) {
+  const P = m.P0src, n = P.length / 3, ids = new Map(), G = new Int32Array(n);
+  for (let i = 0; i < n; i++) {
+    const k = Math.round(P[i*3] * 1000) + "," + Math.round(P[i*3+1] * 1000) + "," + Math.round(P[i*3+2] * 1000);
+    let g = ids.get(k); if (g === undefined) { g = ids.size; ids.set(k, g); } G[i] = g;
+  }
+  const ng = ids.size, GS = new Int32Array(ng + 1), GL = new Int32Array(n);
+  for (let i = 0; i < n; i++) GS[G[i] + 1]++;
+  for (let g = 0; g < ng; g++) GS[g + 1] += GS[g];
+  const fill = GS.slice(0, ng);
+  for (let i = 0; i < n; i++) GL[fill[G[i]]++] = i;
+  m.G = G; m.GS = GS; m.GL = GL; m.FN = new Float32Array(n);   // normale della faccia (pesata con l'area), per triangolo
+}
+const SMOOTH_COS = Math.cos(60 * Math.PI / 180);
 function skin(amt) {
   const M = boneMats(amt);
   for (const m of S.meshes) {
@@ -6351,12 +7025,27 @@ function skin(amt) {
         ox += w * (R[0]*x + R[1]*y + R[2]*z + B.t[0]); oy += w * (R[3]*x + R[4]*y + R[5]*z + B.t[1]); oz += w * (R[6]*x + R[7]*y + R[8]*z + B.t[2]); }
       P[i*3] = ox; P[i*3+1] = oy; P[i*3+2] = oz;
     }
-    const N = m.N;
+    const N = m.N, FN = m.FN, smooth = $("smooth").checked && m.G;
     for (let t = 0; t < n; t += 3) {
       const a = t*3, b = a + 3, c = a + 6;
       const ux = P[b]-P[a], uy = P[b+1]-P[a+1], uz = P[b+2]-P[a+2], vx = P[c]-P[a], vy = P[c+1]-P[a+1], vz = P[c+2]-P[a+2];
-      let nx = uy*vz - uz*vy, ny = uz*vx - ux*vz, nz = ux*vy - uy*vx; const l = Math.hypot(nx, ny, nz) || 1; nx /= l; ny /= l; nz /= l;
+      let nx = uy*vz - uz*vy, ny = uz*vx - ux*vz, nz = ux*vy - uy*vx;
+      FN[t] = nx; FN[t+1] = ny; FN[t+2] = nz;                            // non normalizzata: pesa con l'area
+      const l = Math.hypot(nx, ny, nz) || 1; nx /= l; ny /= l; nz /= l;
       for (const q of [a, b, c]) { N[q] = nx; N[q+1] = ny; N[q+2] = nz; }
+    }
+    if (smooth) {
+      const G = m.G, GS = m.GS, GL = m.GL, F0 = N.slice();             // F0: normale piatta (unitaria) di ogni angolo
+      for (let i = 0; i < n; i++) {
+        const g = G[i], ax = F0[i*3], ay = F0[i*3+1], az = F0[i*3+2]; let sx = 0, sy = 0, sz = 0;
+        for (let k = GS[g]; k < GS[g + 1]; k++) {
+          const q = GL[k];
+          if (ax*F0[q*3] + ay*F0[q*3+1] + az*F0[q*3+2] < SMOOTH_COS) continue;   // spigolo vivo: resta duro
+          const t = q - q % 3; sx += FN[t]; sy += FN[t+1]; sz += FN[t+2];
+        }
+        const l = Math.hypot(sx, sy, sz);
+        if (l > 1e-12) { N[i*3] = sx / l; N[i*3+1] = sy / l; N[i*3+2] = sz / l; }
+      }
     }
     gl.bindBuffer(gl.ARRAY_BUFFER, m.bp); gl.bufferData(gl.ARRAY_BUFFER, P, gl.DYNAMIC_DRAW);
     gl.bindBuffer(gl.ARRAY_BUFFER, m.bn); gl.bufferData(gl.ARRAY_BUFFER, N, gl.DYNAMIC_DRAW);
@@ -6378,6 +7067,7 @@ function frame(ts) {
   if ($("anim").checked) amt *= 0.5 - 0.5 * Math.cos(ts / 900);
   const key = pose + "|" + amt.toFixed(3);
   if (liveAdjust()) lastPoseKey = "";
+  if ($("smooth").checked !== lastSmooth) { lastSmooth = $("smooth").checked; lastPoseKey = ""; }
   if (key !== lastPoseKey) { skin(amt); lastPoseKey = key; }
   const cp = Math.cos(cam.pitch);
   const eye = [cam.tx + cam.dist * Math.sin(cam.yaw) * cp, cam.ty + cam.dist * Math.sin(cam.pitch), cam.tz + cam.dist * Math.cos(cam.yaw) * cp];
@@ -6507,6 +7197,33 @@ def fbx2nbd_module():
     return importlib.reload(fbx2nbd)
 
 
+def refresh_fbm(fbx, on_line=print):
+    """Cartella <nome>.fbm accanto all'FBX (la crea 3ds Max o un altro programma quando apre l'FBX e ne estrae
+    le texture): fbx2nbd preferisce i file su disco alla texture incorporata, quindi una copia vecchia li'
+    finirebbe nell'NBD. Le texture con lo stesso nome vengono sostituite con quelle appena create."""
+    import shutil
+    fbm = os.path.splitext(fbx)[0] + ".fbm"
+    if not os.path.isdir(fbm):
+        return 0
+    base = os.path.dirname(os.path.abspath(fbx))
+    n = 0
+    for f in os.listdir(fbm):
+        src, dst = os.path.join(base, f), os.path.join(fbm, f)
+        if not os.path.isfile(src) or not os.path.isfile(dst):
+            continue
+        try:
+            with open(src, "rb") as a, open(dst, "rb") as b:
+                if a.read() == b.read():
+                    continue
+            shutil.copyfile(src, dst)
+            n += 1
+        except OSError as e:
+            on_line("ATTENZIONE: %s non aggiornato (%s)" % (dst, e))
+    if n:
+        on_line("aggiornate %d texture in %s (copie vecchie lasciate da un altro programma)" % (n, os.path.basename(fbm)))
+    return n
+
+
 def to_nbd(fbx, nbd, ambient=20, on_line=print):
     """FBX -> NBD con fbx2nbd.py, poi scheletro e materiali come i personaggi originali (tipi dei nodi, ordine
     dei figli, ambient, niente riflesso). -> True se riuscito."""
@@ -6529,6 +7246,7 @@ def to_nbd(fbx, nbd, ambient=20, on_line=print):
                     on_line("  " + ln.rstrip())
             return len(t)
     w = _W()
+    refresh_fbm(fbx, on_line)
     try:
         with contextlib.redirect_stdout(w):
             rc = mod.main([fbx, nbd, "--no-addon", "-q"])
@@ -6682,6 +7400,8 @@ def gui():
     var("make_nbd", st.get("make_nbd", True), tk.BooleanVar)
     var("arms_p06", st.get("arms_p06", True), tk.BooleanVar)
     var("shoulder_lift", str(st.get("shoulder_lift", 8)))
+    var("hands_on", False, tk.BooleanVar)
+    var("hands", 0.0, tk.DoubleVar)
     var("shoulder_shift", str(st.get("shoulder_shift", 0)))
     SHMODES = [("no", "come DAZ"), ("liscia", "sfumati"), ("p06", "copiati da P06")]
     var("shoulder_mode", dict(SHMODES).get(st.get("shoulder_mode", "no"), SHMODES[0][1]))
@@ -6948,6 +7668,14 @@ def gui():
     v_flat = tk.BooleanVar(value=False)
     ttk.Label(fcull, text="   in queste zone, lasciando un bordo attorno ai capi (cm):",
               foreground="#555").grid(row=1, column=0, columnspan=10, sticky="w")
+    v_gap = tk.DoubleVar(value=6.0)
+    fgp = ttk.Frame(fcull)
+    fgp.grid(row=3, column=0, columnspan=10, sticky="w", pady=(4, 0))
+    ttk.Label(fgp, text="Distanza strati (un capo perde le facce sotto quelli piu' in basso nella lista):").pack(side="left")
+    lb_gap = ttk.Label(fgp, text="6 mm", width=6)
+    ttk.Scale(fgp, from_=0, to=20, orient="horizontal", length=140, variable=v_gap,
+              command=lambda v: (v_gap.set(round(float(v))), lb_gap.configure(text="%d mm" % v_gap.get()))).pack(side="left", padx=4)
+    lb_gap.pack(side="left")
     v_fa, v_ft = tk.DoubleVar(value=0.0), tk.DoubleVar(value=0.0)
     ffr = ttk.Frame(t_v)
     ffr.grid(row=5, column=0, columnspan=3, sticky="w", pady=(4, 0))
@@ -6962,6 +7690,7 @@ def gui():
     ttk.Scale(ffr, from_=-30, to=30, orient="horizontal", length=120, variable=v_ft,
               command=lambda v: (v_ft.set(round(float(v))), lb_ft.configure(text="%+d" % v_ft.get()))).pack(side="left", padx=3)
     lb_ft.pack(side="left")
+    ttk.Button(ffr, text="Forma corpo...", command=lambda: shape_dialog()).pack(side="left", padx=(14, 0))
     v_zone, v_cm = {}, {}
     for i, (z, lab) in enumerate((("neck", "collo"), ("torso", "busto"), ("arms", "braccia"), ("legs", "gambe"),
                                   ("feet", "piedi"))):
@@ -7031,6 +7760,17 @@ def gui():
     ttk.Entry(rt, textvariable=v_htex, width=30).pack(side="left", padx=4, fill="x", expand=True)
     ttk.Button(rt, text="Sfoglia...", command=lambda: (v_htex.set(filedialog.askopenfilename(
         filetypes=[("Immagini", "*.png *.jpg *.jpeg *.tga *.bmp"), ("Tutti", "*")]) or v_htex.get()), store_outfit())).pack(side="left")
+    rs_ = ttk.Frame(t_c)
+    rs_.pack(fill="x", pady=(0, 3))
+    v_hstd = tk.BooleanVar(value=True)
+    v_hrep = tk.StringVar(value="4")
+    ttk.Checkbutton(rs_, text="Texture standard al posto di quelle DAZ (poi la colori qui sotto); ripetuta",
+                    variable=v_hstd, command=lambda: store_outfit()).pack(side="left")
+    sp_rep = ttk.Spinbox(rs_, from_=1, to=16, increment=1, textvariable=v_hrep, width=4, command=lambda: store_outfit())
+    sp_rep.pack(side="left", padx=3)
+    sp_rep.bind("<FocusOut>", lambda e: store_outfit())
+    ttk.Label(rs_, text="volte in larghezza (piu' volte = ciocche piu' fini)", foreground="#555").pack(side="left")
+    ttk.Label(t_c, text="   La texture del campo sopra, se c'e', ha la precedenza.", foreground="#666").pack(anchor="w")
     hair_color = ColorBox(t_c, "Colore dei capelli", "capelli")
     hair_color.frame.pack(fill="x", pady=4)
     fpos = ttk.LabelFrame(t_c, text="Ritocco della posizione (dopo l'adattamento automatico)", padding=4)
@@ -7328,6 +8068,115 @@ def gui():
         ttk.Button(bf, text="Chiudi", command=lambda: (save(), dlg.destroy(), build_sliders(cur_outfit()),
                                                       refresh_estimate())).pack(side="left")
 
+    def shape_dialog():
+        """Forma del corpo DAZ in questo outfit: pettorali, bacino, cosce, stinchi, labbra (scala, rotazione,
+        posizione attorno all'osso). Coppie sinistra/destra a specchio."""
+        of = cur_outfit()
+        if of is None:
+            return
+        dlg = tk.Toplevel(root)
+        dlg.title("Forma corpo (%s)" % of["name"])
+        dlg.transient(root)
+        dlg.geometry("+%d+%d" % (root.winfo_rootx() + 380, root.winfo_rooty() + 260))
+        frm = ttk.Frame(dlg, padding=10)
+        frm.pack(fill="both")
+        ttk.Label(frm, text="Modello DAZ prima della conversione, solo per l'outfit '%s' (lo scheletro OB non cambia).\n"
+                            "Si muove la parte legata a quell'osso, vestiti compresi. L'anteprima 3D si aggiorna quando "
+                            "lasci il cursore." % of["name"], foreground="#555").grid(row=0, column=0, columnspan=3,
+                                                                                     sticky="w", pady=(0, 6))
+        labs = {k: lab for k, lab, _b, _p, _w in SHAPE_GROUPS}
+        what = {k: w for k, _l, _b, _p, w in SHAPE_GROUPS}
+        pair = {k: p_ for k, _l, _b, p_, _w in SHAPE_GROUPS}
+        gf = ttk.Frame(frm)
+        gf.grid(row=1, column=0, columnspan=3, sticky="w", pady=(0, 6))
+        ttk.Label(gf, text="Parte:").pack(side="left")
+        cb = ttk.Combobox(gf, state="readonly", width=20, values=[labs[k] for k, *_ in SHAPE_GROUPS])
+        cb.pack(side="left", padx=6)
+        mod_lbl = ttk.Label(gf, text="", foreground="#555")
+        mod_lbl.pack(side="left", padx=(8, 0))
+        cur = {"k": SHAPE_GROUPS[0][0]}
+        scs = {}
+
+        def rng(k, kk):
+            if kk == "s":
+                return 50, 150
+            if kk.startswith("r"):
+                return (-20, 20) if k.startswith("lip") else (-30, 30)
+            return (-1, 1) if k.startswith("lip") else (-3, 3)
+
+        def show(kk):
+            val = float(scs[kk][0].get())
+            scs[kk][1].configure(text=("%.0f %%" if kk == "s" else ("%+.0f gradi" if kk.startswith("r") else "%+.2f cm")) % val)
+
+        def mods():
+            o2 = cur_outfit()
+            act = shape_active((o2 or {}).get("shape"))
+            mod_lbl.configure(text=("modificate: " + ", ".join(labs[k] for k in act)) if act else "nessuna modifica")
+
+        def save(*_):
+            o2 = cur_outfit()
+            if o2 is None:
+                return
+            k = cur["k"]
+            v = {kk: round(float(scs[kk][0].get()), 1 if kk == "s" or kk.startswith("r") else 2) for kk in SHAPE_KEYS}
+            sh = o2.setdefault("shape", {})
+            if shape_active({k: v}):
+                sh[k] = v
+            else:
+                sh.pop(k, None)
+            mods()
+            store_soft()
+
+        def load(*_):
+            k = cur["k"]
+            v = ((cur_outfit() or {}).get("shape") or {}).get(k) or {}
+            for kk, (sc_, lb_, nm) in scs.items():
+                lo_, hi_ = rng(k, kk)
+                sc_.configure(from_=lo_, to=hi_)
+                sc_.set(float(v.get(kk, 100.0 if kk == "s" else 0.0)))
+                on = kk == "s" or (kk[0] in what[k])
+                sc_.state(["!disabled"] if on else ["disabled"])
+                if kk == "px":
+                    nm.configure(text="Fuori / dentro" if pair[k] else "Sinistra / destra")
+                show(kk)
+            mods()
+        names = {"s": "Scala", "rx": "Inclina avanti / indietro", "ry": "Gira", "rz": "Inclina di lato",
+                 "px": "Fuori / dentro", "py": "Su / giu'", "pz": "Avanti / indietro"}
+        for i, kk in enumerate(SHAPE_KEYS):
+            nm = ttk.Label(frm, text=names[kk])
+            nm.grid(row=i + 2, column=0, sticky="w")
+            sc_ = ttk.Scale(frm, from_=-1, to=1, orient="horizontal", length=260, command=lambda v, kk=kk: show(kk))
+            sc_.grid(row=i + 2, column=1, padx=6, pady=2)
+            lb_ = ttk.Label(frm, text="", width=10)
+            lb_.grid(row=i + 2, column=2, sticky="w")
+            scs[kk] = (sc_, lb_, nm)
+            sc_.bind("<ButtonRelease-1>", save)
+
+        def pick(*_):
+            cur["k"] = SHAPE_GROUPS[cb.current()][0]
+            load()
+        cb.bind("<<ComboboxSelected>>", pick)
+        cb.current(0)
+
+        def reset_one():
+            for kk, (sc_, _l, _n) in scs.items():
+                sc_.set(100.0 if kk == "s" else 0.0)
+                show(kk)
+            save()
+
+        def reset_all():
+            o2 = cur_outfit()
+            if o2 is not None:
+                o2.pop("shape", None)
+            load()
+            store_soft()
+        bf = ttk.Frame(frm)
+        bf.grid(row=len(SHAPE_KEYS) + 2, column=0, columnspan=3, pady=(8, 0), sticky="e")
+        ttk.Button(bf, text="Azzera questa parte", command=reset_one).pack(side="left", padx=4)
+        ttk.Button(bf, text="Azzera tutto", command=reset_all).pack(side="left", padx=4)
+        ttk.Button(bf, text="Chiudi", command=lambda: (save(), dlg.destroy())).pack(side="left")
+        load()
+
     def style_dialog(g):
         """Texture personalizzata (stessa UV) e colore di tutto il capo, in questo outfit."""
         of = cur_outfit()
@@ -7376,6 +8225,141 @@ def gui():
         bf.pack(anchor="e", pady=(8, 0))
         ttk.Button(bf, text="Chiudi", command=lambda: (save(), dlg.destroy(), build_sliders(cur_outfit()))).pack(side="left")
 
+    def ensure_parts(then):
+        """Materiali e pezzi di tutti i capi, letti una volta sola con Blender (servono alla finestra Parti)."""
+        if state.get("parts") is not None:
+            then()
+            return
+        fbx = V["fbx"].get().strip()
+        if not os.path.isfile(fbx):
+            messagebox.showerror("daz2ob", "Scegli l'FBX e premi Analizza.")
+            return
+        out = os.path.join(state["tmp"], "parts%d" % len(os.listdir(state["tmp"])))
+
+        def done(rc):
+            try:
+                state["parts"] = json.load(open(os.path.join(out, "parts.json"), encoding="utf-8"))
+            except Exception:
+                tlog("ERRORE: materiali e pezzi dei capi non letti (codice %d)" % rc)
+                return
+            then()
+        run_bg(["--daz2ob-parts", fbx, out], "Leggo materiali e pezzi di tutti i capi (solo la prima volta, "
+               "circa mezzo minuto)...", done, clear=False)
+
+    def parts_dialog(g):
+        """Per un capo dell'outfit: ogni materiale e ogni pezzo staccato -> normale / lente / togli."""
+        if cur_outfit() is None:
+            return
+        ensure_parts(lambda: parts_window(g))
+
+    def parts_window(g):
+        of = cur_outfit()
+        info = (state.get("parts") or {}).get(g)
+        if of is None:
+            return
+        if not info:
+            messagebox.showinfo("daz2ob", "Non trovo '%s' nell'FBX letto: premi di nuovo Analizza." % short_name(g))
+            return
+        cfg = dict((of.get("parts") or {}).get(g) or {})
+        dlg = tk.Toplevel(root)
+        dlg.title("Parti: %s (%s)" % (short_name(g), of["name"]))
+        dlg.transient(root)
+        dlg.geometry("+%d+%d" % (root.winfo_rootx() + 300, root.winfo_rooty() + 120))
+        imgs = []
+        top = ttk.Frame(dlg, padding=(10, 8, 10, 0))
+        top.pack(fill="x")
+        ttk.Label(top, text="In arancione la parte (davanti e di lato). \"lente\" = trasparente come le lenti "
+                  "riconosciute (oppure tolta/opaca, secondo il menu Lenti del capo); \"togli\" = facce eliminate. "
+                  "Un pezzo vale piu' del suo materiale.", foreground="#555", wraplength=520).pack(anchor="w")
+        cv = tk.Canvas(dlg, width=560, height=440, highlightthickness=0)
+        sb = ttk.Scrollbar(dlg, orient="vertical", command=cv.yview)
+        frm = ttk.Frame(cv, padding=10)
+        frm.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
+        cv.create_window((0, 0), window=frm, anchor="nw")
+        cv.configure(yscrollcommand=sb.set)
+        cv.pack(side="left", fill="both", expand=True)
+        sb.pack(side="left", fill="y")
+        cv.bind_all("<MouseWheel>", lambda e: cv.yview_scroll(int(-e.delta / 120), "units") if cv.winfo_exists() else None)
+        vars_ = {}
+
+        def row(r, thumb, text, key, choices, default):
+            img = None
+            if thumb and os.path.isfile(thumb):
+                try:
+                    img = tk.PhotoImage(file=thumb)
+                    imgs.append(img)
+                except Exception:
+                    img = None
+            ttk.Label(frm, image=img if img else "", text="" if img else "-").grid(row=r, column=0, padx=(0, 8), pady=2)
+            ttk.Label(frm, text=text, wraplength=300).grid(row=r, column=1, sticky="w")
+            v = tk.StringVar(value=cfg.get(key, default))
+            cb = ttk.Combobox(frm, textvariable=v, values=choices, state="readonly", width=16)
+            cb.grid(row=r, column=2, padx=(8, 0))
+            cb.bind("<<ComboboxSelected>>", lambda e: save())
+            vars_[key] = (v, default)
+        r = 0
+        mats = info.get("materials") or []
+        ttk.Label(frm, text="Materiali", font=("TkDefaultFont", 10, "bold")).grid(row=r, column=0, columnspan=3, sticky="w")
+        r += 1
+        for m in mats:
+            auto = "automatico (%s)" % ("lente" if m.get("auto_lens") else "normale")
+            row(r, m.get("thumb"), "%s\n%d triangoli" % (m["name"], m["tris"]), "m:" + m["name"],
+                [auto] + list(PART_MODES), auto)
+            r += 1
+        pieces = info.get("pieces") or []
+        if pieces:
+            ttk.Label(frm, text="Pezzi staccati (dal piu' grande)", font=("TkDefaultFont", 10, "bold")).grid(
+                row=r, column=0, columnspan=3, sticky="w", pady=(10, 0))
+            r += 1
+            for pc in pieces:
+                row(r, pc.get("thumb"), "Pezzo %d: %d triangoli\n%s" % (pc["index"] + 1, pc["tris"], ", ".join(pc["mats"])[:60]),
+                    "p:%d" % pc["index"], ["come il materiale"] + list(PART_MODES), "come il materiale")
+                r += 1
+            if info.get("n_pieces", 0) > len(pieces):
+                ttk.Label(frm, text="... altri %d pezzi piccoli (%d triangoli in tutto): seguono il loro materiale"
+                          % (info["n_pieces"] - len(pieces), info.get("more_tris", 0)), foreground="#555").grid(
+                    row=r, column=0, columnspan=3, sticky="w")
+                r += 1
+        bot = ttk.Frame(dlg, padding=(10, 6))
+        bot.pack(side="bottom", fill="x", before=cv)
+        ttk.Label(bot, text="Opacita' delle lenti scelte qui (%):").pack(side="left")
+        v_op = tk.StringVar(value=str(int(cfg.get("_opacity", 35))))
+        sp = ttk.Spinbox(bot, from_=15, to=100, increment=5, textvariable=v_op, width=5, command=lambda: save())
+        sp.pack(side="left", padx=4)
+        sp.bind("<FocusOut>", lambda e: save())
+
+        def save(*_):
+            o2 = cur_outfit()
+            if o2 is None:
+                return
+            new = {}
+            for key, (v, default) in vars_.items():
+                val = v.get()
+                if val != default and val in PART_MODES:
+                    new[key] = val
+            if any(k.startswith("p:") for k in new):
+                new["_faces"] = info["faces"]
+            if "lente" in new.values():
+                try:
+                    new["_opacity"] = max(15, min(100, int(float(v_op.get()))))
+                except ValueError:
+                    new["_opacity"] = 35
+            if new:
+                o2.setdefault("parts", {})[g] = new
+            else:
+                (o2.get("parts") or {}).pop(g, None)
+            store_soft()
+
+        def close():
+            save()
+            cv.unbind_all("<MouseWheel>")
+            dlg.destroy()
+            build_sliders(cur_outfit())
+            schedule_preview()
+        ttk.Button(bot, text="Chiudi", command=close).pack(side="right")
+        dlg.protocol("WM_DELETE_WINDOW", close)
+        dlg.imgs = imgs
+
     def move_layer(g, d):
         of = cur_outfit()
         if of is None:
@@ -7402,9 +8386,13 @@ def gui():
         ac = set(of.get("acc") or [])
         adj = of.get("adjust") or {}
         for c, t in ((2, "Capo"), (3, "Quota"), (5, "Pelle"), (6, "Trasp. %"), (8, "Acc."), (9, "Rigido"),
-                     (12, "Lenti"), (13, "Osso")):
+                     (13, "Lenti"), (14, "Osso"), (15, "Gambe sep."), (16, "Coperto da")):
             ttk.Label(sl_frame, text=t, foreground="#555").grid(row=0, column=c, columnspan=2 if c == 6 else 1, sticky="w")
-        for r, g in enumerate(layer_order(of), start=1):
+        lo_ = layer_order(of)
+        for r, g in enumerate(lo_, start=1):
+            nxt = [x for x in lo_[r:] if x not in (of.get("transparent") or {})]
+            ttk.Label(sl_frame, text=(short_name(nxt[0])[:14] if nxt else "-"), foreground="#555").grid(
+                row=r, column=16, sticky="w", padx=(6, 0))
             ttk.Button(sl_frame, text="\u2191", width=2, command=lambda g=g: move_layer(g, -1)).grid(row=r, column=0)
             ttk.Button(sl_frame, text="\u2193", width=2, command=lambda g=g: move_layer(g, 1)).grid(row=r, column=1)
             ttk.Label(sl_frame, text=("%d. " % r) + short_name(g)[:18]).grid(row=r, column=2, sticky="w", padx=(2, 4))
@@ -7432,6 +8420,18 @@ def gui():
                 store_soft()
                 root.after_idle(lambda: build_sliders(cur_outfit()))   # mostra/nasconde il menu dell'osso
             ttk.Checkbutton(sl_frame, variable=v_rg, command=on_rigid).grid(row=r, column=9)
+            v_sl = tk.BooleanVar(value=g in (of.get("split_legs") or []))
+
+            def on_split(g=g, v_sl=v_sl):
+                o2 = cur_outfit()
+                if o2 is None:
+                    return
+                lst = [x for x in (o2.get("split_legs") or []) if x != g]
+                if v_sl.get():
+                    lst.append(g)
+                o2["split_legs"] = lst
+                store_soft()
+            ttk.Checkbutton(sl_frame, variable=v_sl, command=on_split).grid(row=r, column=15)
             a_ = adj.get(g) or {}
             moved = abs(float(a_.get("scale", 100)) - 100) > 0.01 or any(abs(float(a_.get(k, 0))) > 0.001 for k in ("dx", "dy", "dz"))
             ttk.Button(sl_frame, text=("Sposta*" if moved else "Sposta"), width=7,
@@ -7439,11 +8439,14 @@ def gui():
             styled = bool(((of.get("style") or {}).get(g) or {}))
             ttk.Button(sl_frame, text=("Colore*" if styled else "Colore"), width=7,
                        command=lambda g=g: style_dialog(g)).grid(row=r, column=11, padx=(2, 0))
-            if (state.get("lens") or {}).get(g):
+            pcfg = (of.get("parts") or {}).get(g) or {}
+            ttk.Button(sl_frame, text=("Parti*" if any(not k.startswith("_") for k in pcfg) else "Parti"), width=6,
+                       command=lambda g=g: parts_dialog(g)).grid(row=r, column=12, padx=(2, 0))
+            if (state.get("lens") or {}).get(g) or "lente" in pcfg.values():
                 LMODES = [("trasparenti", "trasparenti"), ("togli", "togli"), ("opache", "opache")]
                 v_ln = tk.StringVar(value=(of.get("lenses") or {}).get(g, "trasparenti"))
                 cl = ttk.Combobox(sl_frame, textvariable=v_ln, values=[b for _, b in LMODES], state="readonly", width=10)
-                cl.grid(row=r, column=12, padx=(4, 0))
+                cl.grid(row=r, column=13, padx=(4, 0))
 
                 def on_lens(e=None, g=g, v_ln=v_ln):
                     o2 = cur_outfit()
@@ -7456,7 +8459,7 @@ def gui():
                 cur_b = (of.get("rigid_bone") or {}).get(g)
                 v_bn = tk.StringVar(value=next((b for b in BONES if b.split()[0] == cur_b), "automatico"))
                 cbn = ttk.Combobox(sl_frame, textvariable=v_bn, values=BONES, state="readonly", width=16)
-                cbn.grid(row=r, column=13, padx=(4, 0))
+                cbn.grid(row=r, column=14, padx=(4, 0))
 
                 def on_bone(e=None, g=g, v_bn=v_bn):
                     o2 = cur_outfit()
@@ -7528,6 +8531,8 @@ def gui():
         v_ttot.set(("%.0f" % total_pct(of)))
         v_cull.set(bool(of.get("cull_body", True)))
         v_flat.set(bool(of.get("flat_feet", False)))
+        v_gap.set(float(of.get("layer_gap", 6.0)))
+        lb_gap.configure(text="%d mm" % v_gap.get())
         v_fa.set(float(of.get("feet_ankle", 0.0)))
         v_ft.set(float(of.get("feet_toes", 0.0)))
         lb_fa.configure(text="%+d" % v_fa.get())
@@ -7544,6 +8549,8 @@ def gui():
         v_hpct.set(level_to_pct(h))
         hair_pct_label()
         v_htex.set(h.get("tex", ""))
+        v_hstd.set(bool(h.get("std", True)))
+        v_hrep.set(str(h.get("std_rep", 4)))
         v_auto.set(h.get("autofit", True))
         v_follow.set(h.get("follow", True))
         v_hcull.set(dict(SCALP)[scalp_mode(h)])
@@ -7582,6 +8589,7 @@ def gui():
             pass
         of["cull_body"] = bool(v_cull.get())
         of["flat_feet"] = bool(v_flat.get())
+        of["layer_gap"] = round(float(v_gap.get()))
         of["feet_ankle"] = round(float(v_fa.get()))
         of["feet_toes"] = round(float(v_ft.get()))
         of["cull_zones"] = {z: bool(v.get()) for z, v in v_zone.items()}
@@ -7607,7 +8615,11 @@ def gui():
         hn = v_hair.get()
         of["hair"] = {"name": "" if hn == "(nessuno)" else hn, "pct": round(float(v_hpct.get())), "tex": v_htex.get().strip(),
                       "color": hair_color.get(), "autofit": bool(v_auto.get()), "follow": bool(v_follow.get()),
-                      "scalp": {b: a for a, b in SCALP}.get(v_hcull.get(), "colora")}
+                      "scalp": {b: a for a, b in SCALP}.get(v_hcull.get(), "colora"), "std": bool(v_hstd.get())}
+        try:
+            of["hair"]["std_rep"] = max(1, min(16, int(float(v_hrep.get()))))
+        except ValueError:
+            of["hair"]["std_rep"] = 4
         for k in pos_sc:
             of["hair"][k] = round(float(pos_sc[k].get()), 1)
         of["hair"].pop("scale", None)
@@ -7624,7 +8636,7 @@ def gui():
     for w in (hair_color, lips_color, nails_color, makeup_color, eyes_color):
         w.cb = store_soft
     cb_m1.bind("<<ComboboxSelected>>", store_soft)
-    for v in (v_face, v_body, v_gar, v_ttot, v_cull, v_flat, v_fa, v_ft, v_hpct, v_auto, v_follow, v_hcull) + tuple(v_zone.values()) + tuple(v_cm.values()):
+    for v in (v_face, v_body, v_gar, v_ttot, v_cull, v_flat, v_fa, v_ft, v_gap, v_hpct, v_auto, v_follow, v_hcull) + tuple(v_zone.values()) + tuple(v_cm.values()):
         v.trace_add("write", store_soft)
     olist.bind("<<ListboxSelect>>", lambda e: (show_outfit(), schedule_preview()))
 
@@ -7677,6 +8689,8 @@ def gui():
         of["rigid_bone"] = {x: v for x, v in (of.get("rigid_bone") or {}).items() if x in g}
         of["acc"] = [x for x in (of.get("acc") or []) if x in g]
         of["lenses"] = {x: v for x, v in (of.get("lenses") or {}).items() if x in g}
+        of["parts"] = {x: v for x, v in (of.get("parts") or {}).items() if x in g}
+        of["split_legs"] = [x for x in (of.get("split_legs") or []) if x in g]
         of["adjust"] = {x: v for x, v in (of.get("adjust") or {}).items() if x in g}
         if of.get("mesh1") not in g:
             of["mesh1"] = ""
@@ -7864,6 +8878,27 @@ def gui():
             V["fx_" + k_].set(0.0)
             fx_show(k_)
     ttk.Button(fx_f, text="Azzera", command=fx_reset).grid(row=len(FACE_KEYS), column=1, sticky="w", padx=4, pady=(4, 0))
+    fh = ttk.LabelFrame(tab_b, text="Mani (tutti gli outfit; ricalcola il personaggio)", padding=6)
+    fh.pack(fill="x", pady=(6, 0))
+    ttk.Checkbutton(fh, text="Cambia la posa delle mani:", variable=V["hands_on"]).pack(side="left")
+    ttk.Label(fh, text="aperte").pack(side="left", padx=(8, 2))
+    hands_lab = ttk.Label(fh, text="", width=5)
+    sc_hands = ttk.Scale(fh, from_=0, to=100, orient="horizontal", length=200, variable=V["hands"],
+                         command=lambda v: (V["hands"].set(round(float(v))), hands_show()))
+    sc_hands.pack(side="left")
+    ttk.Label(fh, text="serrate").pack(side="left", padx=(2, 4))
+    hands_lab.pack(side="left")
+
+    def hands_show(*_):
+        hands_lab.configure(text="%d %%" % V["hands"].get())
+        sc_hands.state(["!disabled"] if V["hands_on"].get() else ["disabled"])
+    for t_, v_ in (("Aperte", 0), ("Semi aperte", 50), ("Serrate", 100)):
+        ttk.Button(fh, text=t_, width=11, command=lambda v_=v_: (V["hands_on"].set(True), V["hands"].set(v_),
+                                                                 hands_show())).pack(side="left", padx=2)
+    V["hands_on"].trace_add("write", hands_show)
+    hands_show()
+    ttk.Label(tab_b, text="   Se spenta restano come in DAZ. Attenzione: le animazioni del gioco che chiudono le dita "
+                          "(armi) le chiudono ancora di piu'.", foreground="#666").pack(anchor="w")
     fsp = ttk.Frame(tab_b, padding=(6, 4))
     fsp.pack(fill="x")
     ttk.Checkbutton(fsp, text="Togli pezzetti isolati da capelli e capi: al massimo", variable=V["spk_on"]).pack(side="left")
@@ -8400,6 +9435,7 @@ def gui():
         state["orig"] = {g["name"]: g["tris"] for g in res["garments"]}
         state["depth"] = {g["name"]: g.get("depth", 0.0) for g in res["garments"]}
         state["lens"] = {g["name"]: g.get("lens") or [] for g in res["garments"]}
+        state["parts"] = None                          # materiali e pezzi: si leggono alla prima "Parti"
         for g in res["garments"]:
             img = None
             if g.get("thumb") and os.path.isfile(g["thumb"]):
@@ -8515,6 +9551,7 @@ def gui():
                 "shoulder_lift": num("shoulder_lift", float), "shoulder_shift": num("shoulder_shift", float),
                 "shoulder_mode": {b: a for a, b in SHMODES}.get(V["shoulder_mode"].get(), "no"),
                 "shoulder_smooth": num("shoulder_smooth", float), "lip_lower_node27": round(float(V["lip27"].get()), 2),
+                "hands": (round(float(V["hands"].get())) if V["hands_on"].get() else None),
                 "face_expr": {k_: round(float(V["fx_" + k_].get()), 1) for k_, _, _ in FACE_KEYS
                               if abs(float(V["fx_" + k_].get())) > 0.01},
                 "brows": ({"mode": {b: a for a, b in BROW_MODES}.get(V["brow_mode"].get(), "no"),
@@ -8569,6 +9606,9 @@ def gui():
         V["brow_mode"].set(dict(BROW_MODES).get(bj.get("mode", "no"), BROW_MODES[0][1]))
         V["brow_amt"].set(float(bj.get("amount", 50)))
         brow_lab()
+        V["hands_on"].set(job.get("hands") is not None)
+        V["hands"].set(float(job.get("hands") or 0))
+        hands_show()
         fxj = job.get("face_expr") or {}
         for k_, _, _ in FACE_KEYS:
             V["fx_" + k_].set(float(fxj.get(k_, 0.0)))
@@ -8759,7 +9799,7 @@ def main():
     argv = sys.argv[1:]
     if "--" in argv:
         argv = argv[argv.index("--") + 1:]
-    if argv and argv[0] in ("--daz2ob-scan", "--daz2ob-job", "--daz2ob-hairadd", "--daz2ob-hairprev",
+    if argv and argv[0] in ("--daz2ob-scan", "--daz2ob-parts", "--daz2ob-job", "--daz2ob-hairadd", "--daz2ob-hairprev",
                             "--daz2ob-lookprev", "--daz2ob-hairshell", "--daz2ob-server"):
         return main_blender(argv)
     if argv and argv[0] == "--job" and len(argv) > 1:

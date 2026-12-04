@@ -1,10 +1,10 @@
 bl_info = {
-    "name": "Capcom Outbreak Animation Importer (V1.13)",
+    "name": "Capcom Outbreak Animation Importer (V1.15)",
     "author": "Gemini & User",
-    "version": (1, 13, 0),
+    "version": (1, 15, 0),
     "blender": (3, 0, 0),
     "location": "File > Import > Capcom Outbreak Anim (.mot)",
-    "description": "V1.13: Save loop/loopFrame as custom property on action",
+    "description": "V1.15: face locations (Node23-27) in game units, as seen in game",
     "category": "Import-Export",
 }
 
@@ -12,6 +12,79 @@ import bpy
 import struct
 from bpy_extras.io_utils import ImportHelper
 from bpy.props import BoolProperty
+
+# ============================================================
+# LOCATION FACCIALI (Node23-27) IN UNITA' DI GIOCO  - blocco condiviso v1
+# Nel gioco la location di sopracciglia, palpebre e mandibola e' la posizione
+# ASSOLUTA dell'osso rispetto al padre (Node22), in unita' di gioco: raw / 16,
+# come tutte le altre location. In Blender si mostra come scarto dalla posa a
+# riposo:  blender = raw/16 - riposo   ;   raw = round((blender + riposo) * 16)
+# Le action con  action["face_units"] == "game"  usano questa regola. Le action
+# senza etichetta sono quelle vecchie (raw / -256, palpebre raw / -512) e
+# vengono ancora esportate con la regola vecchia: escono identiche a prima.
+# ============================================================
+
+FACE_LOC_NODES = (23, 24, 25, 26, 27)
+FACE_LOC_DIV = 16.0
+FACE_LEGACY_DIV = {23: -256.0, 24: -512.0, 25: -256.0, 26: -512.0, 27: -256.0}
+FACE_REST_STD = {                 # offset dal padre (Node22) nello scheletro standard (t-pose.bvh)
+    23: (3.0, 7.446762, 8.0),
+    24: (3.054706, 6.600006, 7.983146),
+    25: (-3.0, 7.446762, 8.0),
+    26: (-3.0, 6.600006, 8.0),
+    27: (0.0, 2.459518, 0.736459),
+}
+FACE_UNITS_KEY = "face_units"
+FACE_UNITS_GAME = "game"
+
+
+def is_face_loc(node_idx, prop):
+    return node_idx in FACE_LOC_NODES and prop == "location"
+
+
+def face_rest(arm, node_idx):
+    """Posizione a riposo (X, Y, Z) di NodeN rispetto al padre, in unita' di gioco: letta dal rig,
+    altrimenti (osso mancante o misure fuori scala) quella dello scheletro standard."""
+    try:
+        b = arm.data.bones.get(f"Node{node_idx}") if arm is not None and arm.type == 'ARMATURE' else None
+        if b is not None and b.parent is not None:
+            d = b.head_local - b.parent.head_local
+            if 1.0 < d.length < 40.0:
+                return (float(d.x), float(d.y), float(d.z))
+    except Exception:
+        pass
+    return FACE_REST_STD[node_idx]
+
+
+def action_face_game(action):
+    """True se l'action usa le location facciali in unita' di gioco (formato nuovo)."""
+    try:
+        return action is not None and action.get(FACE_UNITS_KEY) == FACE_UNITS_GAME
+    except Exception:
+        return False
+
+
+def mark_face_game(action):
+    if action is not None:
+        action[FACE_UNITS_KEY] = FACE_UNITS_GAME
+
+
+def face_decode(node_idx, idx, raw_or_float, is_float, rest):
+    """Valore del file -> valore Blender (formato nuovo). rest = face_rest(...)."""
+    game = float(raw_or_float) if is_float else raw_or_float / FACE_LOC_DIV
+    return game - rest[idx]
+
+
+def face_tangent_decode(c, is_float):
+    """Tangente del file (per frame) -> pendenza Blender (unita' per frame)."""
+    return float(c) if is_float else c / FACE_LOC_DIV
+
+
+def face_encode(idx, value, is_float, rest):
+    """Valore Blender (formato nuovo) -> valore del file (float o int16 non ancora arrotondato)."""
+    game = value + rest[idx]
+    return game if is_float else game * FACE_LOC_DIV
+
 
 def apply_capcom_logic_v15(filepath, append_mode=False, frame_offset=0, create_new_action=False, ignore_face=False):
     print("\n" + "="*60)
@@ -75,19 +148,23 @@ def apply_capcom_logic_v15(filepath, append_mode=False, frame_offset=0, create_n
     bpy.context.scene.render.fps = 60
     bpy.context.scene.render.fps_base = 1.0
 
-     # Pulisci animazione precedente e resetta la pose
-    if arm.animation_data:
-        arm.animation_data_clear()
- 
-    # Clear User Transforms su tutti i bone (equivalente di Alt+R, Alt+G, Alt+S)
-    prev_active = bpy.context.view_layer.objects.active
-    prev_mode   = arm.mode
-    bpy.context.view_layer.objects.active = arm
-    bpy.ops.object.mode_set(mode='POSE')
-    bpy.ops.pose.select_all(action='SELECT')
-    bpy.ops.pose.transforms_clear()
-    bpy.ops.object.mode_set(mode=prev_mode)
-    bpy.context.view_layer.objects.active = prev_active
+    # Pulisci animazione precedente e resetta la pose.
+    # In Append Mode NON si pulisce niente: l'action attuale resta sul rig con tutte le sue chiavi
+    # e i frame del nuovo file vengono aggiunti dal frame corrente (v1.14; prima venivano persi
+    # i frame del vecchio .mot).
+    if not append_mode:
+        if arm.animation_data:
+            arm.animation_data_clear()
+
+        # Clear User Transforms su tutti i bone (equivalente di Alt+R, Alt+G, Alt+S)
+        prev_active = bpy.context.view_layer.objects.active
+        prev_mode   = arm.mode
+        bpy.context.view_layer.objects.active = arm
+        bpy.ops.object.mode_set(mode='POSE')
+        bpy.ops.pose.select_all(action='SELECT')
+        bpy.ops.pose.transforms_clear()
+        bpy.ops.object.mode_set(mode=prev_mode)
+        bpy.context.view_layer.objects.active = prev_active
     
     if arm:
         # Se create_new_action, crea una nuova action
@@ -127,6 +204,17 @@ def apply_capcom_logic_v15(filepath, append_mode=False, frame_offset=0, create_n
                 if node.animation_data:
                     node.animation_data_clear()
     
+    # Location del viso: formato nuovo (unita' di gioco) salvo quando si aggiunge (Append) a
+    # un'action vecchia che ha gia' location del viso nel formato -256/-512: in quel caso si
+    # resta nel formato vecchio, per non mescolare le due scale nella stessa action.
+    face_game_mode = True
+    if append_mode and arm and arm.animation_data and arm.animation_data.action:
+        _act = arm.animation_data.action
+        if not action_face_game(_act) and any(
+                fc.data_path in [f'pose.bones["Node{n}"].location' for n in FACE_LOC_NODES] for fc in _act.fcurves):
+            face_game_mode = False
+            print("FACE: existing action uses the OLD face scale (-256/-512): appending in the old scale")
+
     track_types = {
         0x001: ("SCL_X", "scale", 0),
         0x002: ("SCL_Y", "scale", 1),
@@ -271,7 +359,14 @@ def apply_capcom_logic_v15(filepath, append_mode=False, frame_offset=0, create_n
                                 track_list.append(f"{label}({t_keys}keys)")
                                 
                                 is_facial = 23 <= global_node_idx <= 27
-                                if is_facial and prop == "location":
+                                face_game = face_game_mode and is_facial and prop == "location"
+                                face_rest_v = 0.0
+                                if face_game:
+                                    # unita' di gioco: valore = raw/16 - posizione a riposo
+                                    div = FACE_LOC_DIV
+                                    mult = 1.0
+                                    face_rest_v = face_rest(arm, global_node_idx)[idx]
+                                elif is_facial and prop == "location":
                                     # Node23/25 usano FACE_PRECISION, Node24/26 usano FACE_PRECISION_ALT.
                                     # Segno invertito su TUTTI gli assi (X,Y,Z) tramite
                                     # precisione negativa, coerente con l'exporter.
@@ -328,7 +423,7 @@ def apply_capcom_logic_v15(filepath, append_mode=False, frame_offset=0, create_n
                                         # visivamente in modo corretto).
                                         write_target = target
                                         write_node_name = node_name
-                                        write_val = f_val
+                                        write_val = f_val - face_rest_v
                                         
                                         # Correzione visiva: solo Node2.LOC_Y (idx==1),
                                         # solo nei modelli HD. f_val resta il valore
@@ -387,16 +482,17 @@ def apply_capcom_logic_v15(filepath, append_mode=False, frame_offset=0, create_n
                                                 # Calcola le posizioni delle handle
                                                 # Usiamo delta_x = 1 frame (come nell'exporter)
                                                 delta_x = 1.0
+                                                tdiv = 1.0 if format_type == 0x22 else div   # float: tangenti in unita' reali
                                                 
                                                 # Handle sinistra (in tangent = c0)
                                                 # c0 = (delta_y * precision) / delta_x
                                                 # delta_y = (c0 * delta_x) / precision
-                                                delta_y_left = (c0 * delta_x) / div
+                                                delta_y_left = (c0 * delta_x) / tdiv
                                                 kf.handle_left[0] = kf.co[0] - delta_x
                                                 kf.handle_left[1] = kf.co[1] - delta_y_left
                                                 
                                                 # Handle destra (out tangent = c1)
-                                                delta_y_right = (c1 * delta_x) / div
+                                                delta_y_right = (c1 * delta_x) / tdiv
                                                 kf.handle_right[0] = kf.co[0] + delta_x
                                                 kf.handle_right[1] = kf.co[1] + delta_y_right
                             
@@ -436,6 +532,8 @@ def apply_capcom_logic_v15(filepath, append_mode=False, frame_offset=0, create_n
             action = arm.animation_data.action
             action["capcom_loop"] = file_has_loop
             action["capcom_loop_frame"] = file_loop_frame
+            if face_game_mode:
+                mark_face_game(action)          # location del viso in unita' di gioco
             print(f"Saved loop info on action '{action.name}': loop={file_has_loop}, loop_frame={file_loop_frame}")
         
         print(f"\n{'='*60}")
@@ -451,7 +549,7 @@ def apply_capcom_logic_v15(filepath, append_mode=False, frame_offset=0, create_n
 
 class IMPORT_OT_capcom_outbreak_v15(bpy.types.Operator, ImportHelper):
     bl_idname = "import_anim.capcom_outbreak_v15"
-    bl_label = "Import Outbreak v1.13"
+    bl_label = "Import Outbreak v1.15"
     filename_ext = ".mot"
     
     create_new_action: BoolProperty(

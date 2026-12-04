@@ -51,7 +51,8 @@ import struct
 import subprocess
 import sys
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
+SHOULDER_LIFT = 0.0          # gradi: spalle alzate (impostato da any2outbreak)
 
 # ------------------------------------------------------------------------------------------------
 # Scheletro Outbreak (identico a fbx_autorig: T-pose del progetto) e gruppi di animazione
@@ -738,6 +739,19 @@ def convert(src, out, max_tris, atlas_body=512, atlas_head=256, max_verts=0):
             dz = J[chain[0]][2] - T[chain[0]][2]
             for n in chain:
                 T[n] = T[n] + np.array([0.0, 0.0, dz])
+    # spalle alzate (any2outbreak --shoulder-lift): il braccio parte piu' in alto dell'osso, come ruotando
+    # la clavicola verso l'alto di N gradi; il braccio resta orizzontale
+    if SHOULDER_LIFT:
+        for cl, ch, sg in (("Node12", ("Node13", "Node14", "Node15", "Node32", "Node33", "Node34", "Node35"), 1.0),
+                           ("Node16", ("Node17", "Node18", "Node19", "Node28", "Node29", "Node30", "Node31"), -1.0)):
+            if cl in T and cl in J and ch[0] in J:
+                # stessa alzata del modello sorgente (lunghezza della sua clavicola): la linea delle spalle
+                # sorgente e quella di destinazione salgono uguale e testa e busto non si spostano
+                v = np.array([sg * np.linalg.norm((J[ch[0]] - J[cl])[:2]), 0.0, 0.0])
+                ang = math.radians(SHOULDER_LIFT) * sg
+                Rz = np.array([[math.cos(ang), -math.sin(ang), 0.0], [math.sin(ang), math.cos(ang), 0.0], [0.0, 0.0, 1.0]])
+                for n in ch:
+                    T[n] = T[n] + (Rz @ v - v)
     # caviglie: tengo l'altezza del modello (scarpe e tacchi restano a terra)
     for n in ("Node6", "Node9"):
         if n in J:
@@ -967,12 +981,27 @@ SPLIT_ORDER = ["Node3", "Node4", "Node5", "Node6", "Node7", "Node8", "Node9", "N
                "Node20", "Node21", "Node22", "Node23", "Node24", "Node25", "Node26", "Node27", "Node1", "Node2"]
 
 
+def _trim_materials(bpy, o):
+    """Toglie gli slot materiale che nessun triangolo usa: la mesh dichiara solo cio' che usa davvero."""
+    used = {p.material_index for p in o.data.polygons}
+    if len(used) == len(o.data.materials) or not used:
+        return
+    bpy.ops.object.select_all(action='DESELECT')
+    bpy.context.view_layer.objects.active = o
+    o.select_set(True)
+    bpy.ops.object.material_slot_remove_unused()
+
+
 def split_meshes(bpy, np, ob, max_verts):
     """Divide Mesh0 in piu' mesh da al massimo max_verts vertici NBD ciascuna (come i personaggi originali:
     una mesh troppo grande non viene disegnata). Mesh0, poi Mesh2, Mesh3... (Mesh1 resta il segnaposto)."""
-    if not max_verts or max_verts <= 0:
-        return [ob]
     me = ob.data
+    multi_mat = len({p.material_index for p in me.polygons}) > 1
+    if not max_verts or max_verts <= 0:
+        if not multi_mat:
+            _trim_materials(bpy, ob)
+            return [ob]
+        max_verts = 10 ** 9                         # una mesh per materiale, nessun limite di vertici
     nl = len(me.loops)
     lv = np.zeros(nl, int)
     me.loops.foreach_get("vertex_index", lv)
@@ -995,22 +1024,30 @@ def split_meshes(bpy, np, ob, max_verts):
     polys = me.polygons
     pnode = [dom[p.vertices[0]] if len({dom[x] for x in p.vertices}) == 3 else
              max(set(dom[x] for x in p.vertices), key=[dom[x] for x in p.vertices].count) for p in polys]
+    # una mesh = un solo materiale (il gioco gestisce male piu' materiali nella stessa mesh);
+    # prima le mesh con l'atlas della testa (faccia, capelli, occhi), poi il resto
+    def mrank(mi):
+        nm = (me.materials[mi].name if mi < len(me.materials) and me.materials[mi] else "")
+        return (0 if "testa" in nm.lower() else 1, mi)
     groups = {}
     for fi, n in enumerate(pnode):
-        groups.setdefault(n, []).append(fi)
-    order = [n for n in SPLIT_ORDER if n in groups] + [n for n in groups if n not in SPLIT_ORDER]
+        groups.setdefault((mrank(polys[fi].material_index), n), []).append(fi)
+    order = sorted(groups, key=lambda k: (k[0], SPLIT_ORDER.index(k[1]) if k[1] in SPLIT_ORDER else 999))
 
     def nkeys(faces):
         return len({keys[l] for fi in faces for l in polys[fi].loop_indices})
 
     # gruppi troppo grandi da soli: tagliati a fette lungo l'altezza
     pieces = []
+    pmat_of = []
     cen = np.zeros((len(polys), 3))
     polys.foreach_get("center", cen.ravel())
     for n in order:
         fl = groups[n]
+        n0 = len(pieces)
         if nkeys(fl) <= max_verts:
             pieces.append(fl)
+            pmat_of += [n[0]] * (len(pieces) - n0)
             continue
         fl = sorted(fl, key=lambda f: cen[f][2])
         cur = []
@@ -1021,18 +1058,21 @@ def split_meshes(bpy, np, ob, max_verts):
                 cur = []
         if cur:
             pieces.append(cur)
-    chunks, cur, cur_keys = [], [], set()
-    for fl in pieces:
+        pmat_of += [n[0]] * (len(pieces) - n0)
+    chunks, cur, cur_keys, cur_m = [], [], set(), None
+    for fl, pm in zip(pieces, pmat_of):
         k = {keys[l] for fi in fl for l in polys[fi].loop_indices}
-        if cur and len(cur_keys | k) > max_verts:
+        if cur and (len(cur_keys | k) > max_verts or pm != cur_m):
             chunks.append(cur)
             cur, cur_keys = [], set()
         cur = cur + fl
         cur_keys |= k
+        cur_m = pm
     if cur:
         chunks.append(cur)
     if len(chunks) == 1:
         log("mesh: %d vertici, una sola mesh (limite %d)" % (nkeys(chunks[0]), max_verts))
+        _trim_materials(bpy, ob)
         return [ob]
     attr = np.zeros(len(polys), int)
     for ci, fl in enumerate(chunks):
@@ -1064,12 +1104,14 @@ def split_meshes(bpy, np, ob, max_verts):
     for o in out:
         if "_chunk" in o.data.attributes:
             o.data.attributes.remove(o.data.attributes["_chunk"])
+        _trim_materials(bpy, o)
     for i, o in enumerate(out):
         nm = "Mesh%d" % (0 if i == 0 else i + 1)               # Mesh1 = segnaposto occhi zombie
         o.name = nm
         o.data.name = nm
-    log("mesh divise per restare sotto %d vertici: %s" % (
-        max_verts, ", ".join("%s %d" % (o.name, n) for o, n in zip(out, sizes))))
+    log("mesh divise (un materiale per mesh, limite %d vertici): %s" % (
+        max_verts, ", ".join("%s %s %d" % (o.name, (o.data.materials[0].name if len(o.data.materials) else "-"), n)
+                             for o, n in zip(out, sizes))))
     return out
 
 
