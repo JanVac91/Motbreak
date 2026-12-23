@@ -14,7 +14,8 @@ SERVE nella stessa cartella: xps2outbreak.py e fbx2nbd.py (quelli gia' del proge
 (lo trova da solo; altrimenti --blender "percorso\\blender.exe" oppure la variabile d'ambiente BLENDER).
 
 FINESTRA (v2)
-  * Modello: scegli il file; viene analizzato (ossa, pesi) in pochi secondi.
+  * Modello: scegli il file (FBX, GLB, GLTF, DAE, VRM, XPS, .mesh); viene analizzato (ossa, pesi) in pochi
+    secondi. Per gli XPS le texture vanno accanto al file, come per xps2outbreak.
   * Ossa: tabella "osso del modello -> Node Outbreak" (riconoscimento automatico + scelta a mano, anche per
     piu' ossa insieme; "segue il genitore" = i suoi vertici vanno al Node del primo genitore). In arancione le
     ossa con pesi non riconosciute, in blu quelle scelte a mano; in rosso cosa manca per convertire.
@@ -52,7 +53,7 @@ import subprocess
 import sys
 import tempfile
 
-__version__ = "2.5.0"
+__version__ = "2.6.0"
 LIFT_DEFAULT = 15
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -98,6 +99,8 @@ def _load_xps2ob():
         import xps2outbreak
     except ImportError:
         raise SystemExit("ERRORE: xps2outbreak.py deve stare nella stessa cartella di any2outbreak.py (%s)" % HERE)
+    if not hasattr(xps2outbreak, "_A2O_READ_XPS"):
+        xps2outbreak._A2O_READ_XPS = xps2outbreak.read_xps       # lettore XPS originale (read_xps verra' sostituito)
     return xps2outbreak
 
 
@@ -1016,12 +1019,9 @@ def apply_pose(np, M, bones, subs):
     return newb
 
 
-def read_any(_ignored_path):
-    """Sostituisce xps2outbreak.read_xps: importa il modello con Blender e ritorna lo stesso dizionario."""
+def _load_blender(xo, np, path):
+    """FBX, GLB/GLTF, DAE, VRM: importa con Blender -> (ossa, sotto-mesh nel formato di xps2outbreak)."""
     import bpy
-    import numpy as np
-    xo = _STATE["xo"]
-    path = _STATE["path"]
     import_model(path)
     objs = list(bpy.data.objects)
     arms = [o for o in objs if o.type == 'ARMATURE']
@@ -1151,6 +1151,61 @@ def read_any(_ignored_path):
                          "F": [(int(a), int(c), int(b)) for a, b, c in tris]})   # XPS: senso orario
     if not subs:
         raise RuntimeError("nessun triangolo utilizzabile nelle mesh")
+    return bones, subs
+
+
+def _load_xps(xo, np, path):
+    """XPS / .mesh: letto da xps2outbreak, texture copiate accanto (cartella temporanea) come per gli altri formati.
+    Coordinate gia' Y su, fronte +Z; facce gia' in senso orario come si aspetta convert()."""
+    data = getattr(xo, "_A2O_READ_XPS", xo.read_xps)(path)
+    bones = [(n, int(p), tuple(float(x) for x in c)) for n, p, c in data["bones"]]
+    log("importato (XPS): %d ossa, %d mesh" % (len(bones), len(data["meshes"])))
+    xdir = os.path.dirname(os.path.abspath(path))
+    files = {f.lower(): f for f in os.listdir(xdir)} if os.path.isdir(xdir) else {}
+    tmp = _STATE["tmp"]
+    cache = _STATE.setdefault("tex", {})
+    subs, missing = [], []
+    nb = len(bones)
+    for m in data["meshes"]:
+        if not m["F"]:
+            continue
+        tn = m["textures"][0] if m["textures"] else ""
+        if tn not in cache:
+            src = files.get(tn.lower()) if tn else None
+            if src:
+                shutil.copyfile(os.path.join(xdir, src), os.path.join(tmp, tn))
+                cache[tn] = tn
+            else:
+                missing.append(tn or "(nessuna)")
+                name = "mancante_%02d.png" % len(cache)
+                xo.write_png(os.path.join(tmp, name), np.full((8, 8, 3), 128, np.uint8))
+                cache[tn] = name
+        BI, BW = [], []
+        for idx, ws in zip(m["BI"], m["BW"]):
+            pr = [(int(b), float(w)) for b, w in zip(idx, ws) if 0 <= int(b) < nb and float(w) > 0]
+            BI.append([b for b, _ in pr])
+            BW.append([w for _, w in pr])
+        subs.append({"name": m["name"], "textures": [cache[tn]], "P": np.asarray(m["P"], float),
+                     "N": np.asarray(m["N"], float), "UV": np.asarray(m["UV"], float), "BI": BI, "BW": BW,
+                     "F": [tuple(int(x) for x in f) for f in m["F"]]})
+    if missing:
+        warn("texture non trovate accanto al file (%d): %s -> grigio. Copia le texture accanto al .xps e rilancia"
+             % (len(missing), ", ".join(missing[:5]) + (" ..." if len(missing) > 5 else "")))
+    if not subs:
+        raise RuntimeError("nessun triangolo utilizzabile nelle mesh")
+    set_naming([b[0] for b in bones])
+    return bones, subs
+
+
+def read_any(_ignored_path):
+    """Sostituisce xps2outbreak.read_xps: importa il modello e ritorna lo stesso dizionario."""
+    import numpy as np
+    xo = _STATE["xo"]
+    path = _STATE["path"]
+    if path.lower().endswith((".xps", ".mesh")):
+        bones, subs = _load_xps(xo, np, path)
+    else:
+        bones, subs = _load_blender(xo, np, path)
     wcount = {}
     for m in subs:
         for idx_, ws_ in zip(m["BI"], m["BW"]):
@@ -2217,10 +2272,6 @@ def gui(blender_hint=None):
         src = v_src.get().strip().strip('"')
         if not src or not os.path.isfile(src):
             messagebox.showerror("any2outbreak", "File non trovato:\n%s" % src)
-            return
-        if src.lower().endswith((".xps", ".mesh")):
-            messagebox.showinfo("any2outbreak", "Per i file XPS usa xps2outbreak.py (oppure la riga di comando):"
-                                                " la finestra per ora lavora con FBX, GLB, GLTF, DAE e VRM.")
             return
         st["src"] = os.path.abspath(src)
         s = load_settings(src)

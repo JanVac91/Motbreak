@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-REOB patcher - Resident Evil Outbreak File 2 (JP), file 2.DAT
-Applica (o toglie) patch scelte a un 2.DAT. Non modifica mai l'originale: salva un nuovo file.
+REOB patcher - Resident Evil Outbreak File 2 (JP), file 2.DAT (game.bin) e 1.DAT (demo.bin, menu)
+Applica (o toglie) patch scelte a un 2.DAT o a un 1.DAT (il file si riconosce dal nome del modulo). Non modifica mai l'originale: salva un nuovo file.
 
   python reob_patcher.py            -> finestra
   python reob_patcher.py --cli 2.DAT out.DAT grab_sounds pl_anim no_virus ...   (senza finestra)
   python reob_patcher.py --list     -> elenco gruppi
   python reob_patcher.py --cli --suoni 2.DAT suoni.txt out.DAT   -> scrive la tabella eventi (gruppo pl_anim gia' applicato)
 
-Gruppi: grab_sounds, pl_anim, pl_hurt, pl_morso, no_virus, gamma_attacchi, licker_presa.
+Gruppi 2.DAT: grab_sounds, pl_anim, pl_hurt, pl_morso, no_virus, gamma_attacchi, licker_presa, zombie_vomito, pl_banco, fermo_l3.
+Gruppi 1.DAT: menu_banco.
 
-Indirizzi = RAM PS2; offset nel file 2.DAT = indirizzo - 0x543000.
+Indirizzi = RAM PS2; offset nel file (2.DAT e 1.DAT) = indirizzo - 0x543000.
 Ogni patch controlla i byte originali: se non coincidono (altra versione del gioco, o gia' toccata
 da altro) il gruppo e' segnato "in conflitto" e non viene scritto.
+
+Codici dei tasti (mappa predefinita, SLPM 0x217620; parole 0x3135F0/F8, 0x3136E0 ecc.):
+Su 0x1, Giu 0x2, Sinistra 0x4, Destra 0x8, X 0x10, Cerchio 0x20, R2 0x40, L2 0x80, Quadrato 0x100,
+Triangolo 0x200, R1 0x400, L1 0x800, L3 0x1000, R3 0x2000, Select 0x4000, Start 0x8000.
 """
 import sys, struct, os
 
@@ -369,6 +374,168 @@ _LK_NEW = [0x86230BF4,                                  # 1AC lh v1,0xBF4(s1)   
            NOP, NOP]
 assert len(_LK_NEW) == len(_LK_ORIG) == 22
 _LICKER = [(_LK_A, words(_LK_NEW), words(_LK_ORIG), (words(_LK_V1),))]
+# Zombie (tipo 0x01), decisione degli attacchi 0x6877F0 (s3 = zombie, s2 = bersaglio; f21 = dislivello, f20 = raggio,
+# s0 = sotto-stato; a 0x687A60 0x611720 controlla il raggio e 0x685980 imposta 2/s0). Il vomito e' 2/3 (animazione 0xC8:
+# conato al fotogramma 5, oggetto vomito al 50). In originale lo sceglie solo con dislivello < -25 (scale), raggio 100.
+# In piano (|dislivello| <= 25) prima: afferrabile (0x57E660) 20% 0xC, 20% 9, 60% presa 6; non afferrabile 50% 0xC, 50% 9.
+# Ora: afferrabile 20% 0xC, 20% 9, 40% presa 6, 20% vomito; non afferrabile un terzo ciascuno 0xC, 9, vomito.
+# Il vomito salta al blocco originale 0x687A54 (raggio 100, s0 = 3); gli altri attacchi raggio 150 come prima.
+# Blocco 0x6879B4-0x687A53 riscritto (unico ingresso dall'esterno: 0x6879AC -> 0x6879EC, inizio del ramo afferrabile).
+_ZV_A = 0x6879B4
+_ZV_END, _ZV_PUKE = 0x687A60, 0x687A54
+SLTI = lambda rt, rs, imm: 0x28000000 | (rs << 21) | (rt << 16) | (imm & 0xFFFF)
+_ZV_ORIG = [0x0C06B970, 0x24040001, 0x3042FFFF, 0x30420001, 0x10400005, NOP, 0x3C024316, 0x4482A000, 0x10000022, 0x2410000C,
+            0x3C024316, 0x4482A000, 0x1000001E, 0x24100009, 0x0C06B970, NOP, 0x3043FFFF, 0x24020064, 0x0062001A, NOP,
+            NOP, 0x00001010, 0x0002163C, 0x0002163F, 0x28410014, 0x10200005, 0x28410028, 0x3C024316, 0x4482A000, 0x1000000D,
+            0x2410000C, 0x10200005, 0x3C024316, 0x3C024316, 0x4482A000, 0x10000007, 0x24100009, 0x4482A000, 0x10000004, 0x24100006]
+_ZV_NEW = [
+    # non afferrabile: resto di rand / 3 -> 0 = 0xC, 1 = 9, 2 = vomito
+    jal(RAND), addiu(A0, ZERO, 1),                               # 9B4
+    _andi(V1, V0, 0xFFFF), addiu(V0, ZERO, 3), 0x0062001A,       # 9BC div zero,v1,v0
+    _lui(AT, 0x4316), 0x4481A000, 0x00001010,                    # 9C8 f20 = 150.0 ; mfhi v0
+    addiu(AT, ZERO, 2), _beq(0x6879D8, _ZV_PUKE, V0, AT),        # 9D4 2 -> vomito
+    addiu(S0, ZERO, 9),                                          # 9DC (ritardo) s0 = 9
+    b_to(0x6879E0, 0x687A40), addiu(AT, ZERO, 0xC), NOP,         # 9E0 -> movz (0 -> 0xC)
+    # afferrabile (ingresso da 0x6879AC, a0 = 1): resto di rand / 100
+    jal(RAND), NOP,                                              # 9EC
+    _andi(V1, V0, 0xFFFF), addiu(V0, ZERO, 0x64), 0x0062001A,    # 9F4
+    _lui(AT, 0x4316), 0x4481A000, 0x00001010,                    # A00 f20 = 150.0 ; mfhi v0
+    SLTI(AT, V0, 0x14), _bne(0x687A10, _ZV_END, AT, ZERO), addiu(S0, ZERO, 0xC),   # A0C < 20 -> 0xC
+    SLTI(AT, V0, 0x28), _bne(0x687A1C, _ZV_END, AT, ZERO), addiu(S0, ZERO, 9),     # A18 < 40 -> 9
+    SLTI(AT, V0, 0x50), _bne(0x687A28, _ZV_END, AT, ZERO), addiu(S0, ZERO, 6),     # A24 < 80 -> presa 6
+    b_to(0x687A30, _ZV_PUKE), NOP, NOP, NOP,                     # A30 resto -> vomito
+    0x0022800A, b_to(0x687A44, _ZV_END), NOP, NOP, NOP]          # A40 movz s0,at,v0 (v0 == 0 -> 0xC)
+assert len(_ZV_NEW) == len(_ZV_ORIG) == 40
+_ZOMBIE = [(_ZV_A, words(_ZV_NEW), words(_ZV_ORIG))]
+# ---- banco animazioni scelto per giocatore ---------------------------------------------------------------
+# Il banco pl%02d_pc_000.bin viene caricato da SLPM 0x1D89C0(n) nello slot n (0x4AD500 + n*0x1F48; salta se lo slot e'
+# gia' caricato); lo slot va in obj+0x51C e obj+0xD10 (0x63F724, 0x63F770). In originale n = obj+0xBB0 (type).
+# Ora n = banco: tabella BANCHI[obj+3] in RAM (obj+3 = indice 0..7: 0-3 giocatori, 4-7 NPC), valore 0 = banco del type,
+# 1..8 = banco 0..7. BANCHI sta nella memoria libera tra la fine dell'SLPM (0x341D00) e lo 0.DAT (0x343000).
+# 0x5BFC40 (risorse dell'entrata i) salta il caricamento se un'altra entrata ha lo stesso type: i due salti (0x5BFD44,
+# 0x5BFD64) sono tolti, il caricatore viene chiamato sempre e salta da solo gli slot gia' caricati.
+# Limite: quando un'entrata cambia personaggio il gioco libera lo slot del type vecchio, non quello del banco.
+# Versione 1 (7 dic, chiave banco*16+type nella tabella 0x755B44): rompeva i banchi diversi da 0, riconosciuta e tolta.
+BANCHI = 0x342F00
+PB = 0x72B000          # zona di codice (zeri, nessun riferimento: 0x72AE07-0x72B490)
+T3, S4 = 11, 20
+def _addu(rd, rs, rt): return (rs << 21) | (rt << 16) | (rd << 11) | 0x21
+def _or(rd, rs, rt): return (rs << 21) | (rt << 16) | (rd << 11) | 0x25
+def _srl(rd, rt, sa): return (rt << 16) | (rd << 11) | (sa << 6) | 2
+def _lb(rt, rs, imm): return 0x80000000 | (rs << 21) | (rt << 16) | (imm & 0xFFFF)
+def _bank(out, t, obj, k):
+    """out = banco dell'oggetto obj (usa solo out e t)"""
+    return [_lbu(t, obj, 3), _sltiu(out, t, 8), ('beq', out, ZERO, 'D' + k), _lui(out, BANCHI >> 16),
+            _addu(out, out, t), _lbu(t, out, BANCHI & 0xFFFF), addiu(t, t, -1), _sltiu(out, t, 8),
+            ('beq', out, ZERO, 'D' + k), NOP, ('beq', ZERO, ZERO, 'E' + k), daddu(out, t, ZERO),
+            ('L', 'D' + k), _lbu(out, obj, 0xBB0), ('L', 'E' + k)]
+_LOAD_IT = [('L', 'LOAD'), _lui(AT, 0x49), _lb(V1, AT, 0x12C8), ('bne', V1, ZERO, 'RET'), NOP] + _bank(V0, V1, A0, 'l') + \
+           [j(0x1D89C0), daddu(A0, V0, ZERO), ('L', 'RET'), JR_RA, NOP]
+_HELP_IT = [('L', 'HA1')] + _bank(A1, AT, S0, 'a') + [JR_RA, NOP, ('L', 'HT3')] + _bank(T3, AT, S0, 't') + [JR_RA, NOP]
+_pbw, _pbl = _asm(PB, _LOAD_IT + _HELP_IT)
+_PB_N = 0x118                                            # zona riservata (lunghezza della versione 1)
+assert 4 * len(_pbw) <= _PB_N
+_v1w, _v1l = _asm(PB, _LOAD_IT + [('L', 'ENTRY'), SD_RA | 0x60] + _bank(V0, AT, A1, 'e') +
+                  [_lbu(V1, A1, 0xBB0), _sll(V0, V0, 4), _or(V0, V0, V1), j(0x5BFC48), _sb(V0, SP, 0x68)] + _HELP_IT)
+_FREE_OLD = [0x24021F48, 0x00821818, 0x3C02004B, 0x2442D500, 0x0806C63C, 0x00432021, NOP]
+def _fix(a, orig, v1): return (a, words(orig), words(orig), (words(v1),))      # ripara la versione 1
+_BANCO = [(PB, words(_pbw).ljust(_PB_N, b"\0"), b"\0" * _PB_N, (words(_v1w).ljust(_PB_N, b"\0"),)),
+          (0x5BFB20, words([j(_pbl['LOAD']), NOP]), words([addiu(SP, SP, -0x10), _lui(AT, 0x49)])),
+          (0x5BFD44, words([NOP]), words([0x1640000B])),                       # bnez s2 -> carica sempre
+          (0x5BFD64, words([NOP]), words([0x16400003])),
+          (0x63F728, words([jal(_pbl['HA1'])]), words([_lbu(A1, S0, 0xBB0)]), (words([jal(_v1l['HA1'])]),)),
+          (0x63F774, words([jal(_pbl['HT3'])]), words([_lbu(T3, S0, 0xBB0)]), (words([jal(_v1l['HT3'])]),)),
+          _fix(0x5BFC20, _FREE_OLD, [_srl(A0, A0, 4)] + _FREE_OLD[:6]),
+          _fix(0x5BFC40, [addiu(SP, SP, -0x70), SD_RA | 0x60], [j(_v1l['ENTRY']), addiu(SP, SP, -0x70)])]
+for _a, _r1, _r0 in ((0x5BFC7C, V0, V0), (0x5BFCC0, A1, A1), (0x5BFD58, V1, V1), (0x5BFD74, V1, V1)):
+    _BANCO.append(_fix(_a, [_lbu(_r1, S4, 0xBB0)], [_lbu(_r1, SP, 0x68)]))
+
+# ---- fermo immagine con L3 (pausa senza menu) -------------------------------------------------------------
+# Pausa del gioco: byte 0x491364 (0 = gioco, 1 = in pausa). Nello stato di partita (0x5CEED0, stato 2 di 0x4912A0)
+# con il flag acceso non gira l'aggiornamento 0x5CF190 (giocatori, nemici, animazioni, virus, timer): restano i tasti
+# per oggetto (0x1B08B0), il menu di pausa 0x6BDE70(4, giocatore) e l'HUD 0x6BBDC0. Anche gli effetti in SLPM
+# 0x1AF4E0/0x1B38A0/0x1B3FA0 e il disegno 0x6C6B20 guardano il flag. A fine frame 0x5CED80 gestisce il tasto: con i
+# controlli gia' passati (non online, gp-0x6348 == 0, 0x491367 != 1, 0x5CEE50() == 0) legge i tasti premuti del pad 1
+# (0x3136E0) e con Select (0x4000) inverte il flag (chiudendo il menu con 0x6BE350 se c'era).
+# Hook a 0x5CEDD0 (lui at,0x31 / lw v1,0x36E0(at)): L3 (0x1000) accende il flag e FZ (0x342F20, RAM libera dopo BANCHI);
+# con FZ acceso L3 spegne entrambi e Select viene ignorato. Se la pausa si spegne per altre vie, FZ si azzera da solo.
+# Con FZ acceso: la chiamata al menu (0x5CEF6C) viene saltata e i tasti di gioco del frame (0x491360) vengono azzerati
+# prima dell'HUD (0x5CEF74), cosi' Triangolo/Start non aprono inventario o mappa. Codice in 0x72B200 (zeri, nessun riferimento).
+# Prima versione (8 dic) con R3 (0x2000): R3 da solo e' anche l'ad-lib (0x6932F0), spostato su L3 (nessun controllo diretto
+# nel 2.DAT/SLPM). La versione R3 e' riconosciuta come originale e sostituita.
+FZ = 0x342F20
+FZ_C = 0x72B200
+FZ_KEY = 0x1000           # L3
+def _freeze_code(key=FZ_KEY):
+    fz = FZ & 0xFFFF
+    items = [
+        ('L', 'PZ'), _lui(AT, 0x34), _lbu(V0, AT, fz), ('beq', V0, ZERO, 'NORMAL'), _lui(AT, 0x49),
+        _lbu(V0, AT, 0x1364), ('bne', V0, ZERO, 'FROZEN'), _lui(AT, 0x34),
+        _sb(ZERO, AT, fz),                                                      # pausa tolta da altro: FZ = 0
+        ('L', 'NORMAL'), _lui(AT, 0x31), _lw(V1, AT, 0x36E0), _andi(V0, V1, key),
+        ('beq', V0, ZERO, 'BACK'), _lui(AT, 0x49),
+        _lbu(V0, AT, 0x1364), ('bne', V0, ZERO, 'BACK'), addiu(V0, ZERO, 1),   # gia' in pausa con Select: tasto ignorato
+        _sb(V0, AT, 0x1364), _lui(AT, 0x34), j(0x5CEE3C), _sb(V0, AT, fz),      # fermo immagine
+        ('L', 'BACK'), j(0x5CEDD8), NOP,                                        # Select come in originale (v1 = tasti)
+        ('L', 'FROZEN'), _lui(AT, 0x31), _lw(V1, AT, 0x36E0), _andi(V0, V1, key),
+        ('beq', V0, ZERO, 'RET'), _lui(AT, 0x49),
+        _sb(ZERO, AT, 0x1364), _lui(AT, 0x34), _sb(ZERO, AT, fz),               # di nuovo: riparte
+        ('L', 'RET'), j(0x5CEE3C), NOP,
+        ('L', 'MW'), _lui(AT, 0x34), _lbu(AT, AT, fz), ('bne', AT, ZERO, 'MR'), NOP, j(0x6BDE70), NOP,
+        ('L', 'MR'), JR_RA, NOP,
+        ('L', 'HW'), _lui(AT, 0x34), _lbu(AT, AT, fz), ('beq', AT, ZERO, 'HGO'), _lui(AT, 0x49),
+        _sw(ZERO, AT, 0x1360),
+        ('L', 'HGO'), j(0x6BBDC0), NOP]
+    return _asm(FZ_C, items)
+_fzw, _fzl = _freeze_code()
+_fzw_r3, _fzl_r3 = _freeze_code(0x2000)                     # versione precedente (R3)
+assert FZ_C + 4 * len(_fzw) <= 0x72B300 and _fzl == _fzl_r3
+_FREEZE = [(FZ_C, words(_fzw), b"\0" * (4 * len(_fzw)), (words(_fzw_r3),)),
+           (0x5CEDD0, words([j(_fzl['PZ']), NOP]), words([_lui(AT, 0x31), _lw(V1, AT, 0x36E0)])),
+           (0x5CEF6C, words([jal(_fzl['MW'])]), words([jal(0x6BDE70)])),
+           (0x5CEF74, words([jal(_fzl['HW'])]), words([jal(0x6BBDC0)]))]
+
+# ---- menu: scelta del banco nella schermata del personaggio (file 1.DAT = demo.bin) ----------------------
+# Schermata di scelta del personaggio: demo.bin 0x553C30(cursore s2, contesto s1), stato in s1+9 (tabella 0x56C370).
+# Stato 1 = scelta: s1+0xE tasti premuti, s1+0x10 premuti + ripetizione (da SLPM 0x3135F0/0x313608).
+# Codici tasti: vedi in cima al file (L1 0x800, R1 0x400); il menu usa 1/2 (costume), 4/8 (personaggio),
+# 0x10 conferma, 0x20 annulla, 0x200. Conferma: 0x5544C0 scrive il personaggio a 0x308078.
+# Hook a 0x553F08 (sw zero,-0x5308(at), at = s1+0x10000; nello slot di ritardo lhu v1,0xE(s1)): MENU legge R1/L1
+# (+1 / -1 su BANCHI[0] = 0x342F00, giro 0..8), suona l'effetto 2 (come il cambio costume) e scrive "PLx"
+# (x = A per il banco del type, 0..7 per pl00..pl07) con 0x1B5050 (colore), 0x1B4FF0 (posizione), 0x1B5090 (testo).
+# ra salvato a 0x342F10. Codice in due zone senza riferimenti: 0x543028-0x54307F (header + inizio .text, come la
+# zona B del 2.DAT) e 0x564430-0x56447F (fine .text).
+MENU_FILE = b"demo.bin"
+MZ_A, MZ_B = 0x543028, 0x564430
+MENU_X, MENU_Y = 0x40, 0x40      # posizione della scritta
+SND_MOVE, F_COLOR, F_POS, F_PRINT = 0x1B8000, 0x1B5050, 0x1B4FF0, 0x1B5090
+T0_, T1_, T2_, T3_, S1_, RA_ = 8, 9, 10, 11, 17, 31
+def _bnel(rs, rt): return 0x54000000 | (rs << 21) | (rt << 16) | 1        # salta solo l'istruzione di ritardo
+def _beql(rs, rt): return 0x50000000 | (rs << 21) | (rt << 16) | 1
+def _menu_code():
+    STR = MZ_B + 0x4C                                      # "PL?" nell'ultima parola della zona B
+    a_items = [('L', 'C'),
+        _sw(ZERO, AT, -0x5308), lhu(T0_, S1_, 0x10), _lui(T1_, 0x34), _sw(RA_, T1_, 0x2F10), _lbu(A0, T1_, 0x2F00),
+        _andi(T2_, T0_, 0x400), _bnel(T2_, ZERO), addiu(A0, A0, 1),
+        _andi(T3_, T0_, 0x800), _bnel(T3_, ZERO), addiu(A0, A0, 8),
+        _sltiu(T2_, A0, 9), _beql(T2_, ZERO), addiu(A0, A0, -9),
+        _lbu(T2_, T1_, 0x2F00), ('beq', T2_, A0, 'DRAW'), _sb(A0, T1_, 0x2F00),
+        jal(SND_MOVE), addiu(A0, ZERO, 2),
+        ('L', 'DRAW'), j(MZ_B), _lui(A0, 0x8080)]
+    b_items = [
+        jal(F_COLOR), _ori(A0, A0, 0x8080), addiu(A0, ZERO, MENU_X), jal(F_POS), addiu(A1, ZERO, MENU_Y),
+        _lui(T1_, 0x34), _lbu(V0, T1_, 0x2F00), addiu(V0, V0, 0x2F), _sltiu(T2_, V0, 0x30), _bnel(T2_, ZERO), addiu(V0, ZERO, 0x41),
+        _lui(A0, STR >> 16), addiu(A0, A0, STR & 0xFFFF), jal(F_PRINT), _sb(V0, A0, 2),
+        _lui(T1_, 0x34), _lw(RA_, T1_, 0x2F10), JR_RA, lhu(V1, S1_, 0xE)]
+    aw, al = _asm(MZ_A, a_items)
+    bw, _ = _asm(MZ_B, b_items)
+    assert MZ_B + 4 * len(bw) <= STR
+    return words(aw), words(bw).ljust(STR - MZ_B, b"\0") + b"PL?\0", al['C']
+_ma, _mb, MENU_C = _menu_code()
+assert len(_ma) <= 0x58 and len(_mb) <= 0x50, (len(_ma), len(_mb))
+_MENU = [(MZ_A, _ma, b"\0" * len(_ma)), (MZ_B, _mb, b"\0" * len(_mb)),
+         (0x553F08, words([jal(MENU_C)]), words([_sw(ZERO, AT, -0x5308)]))]
+
 
 GROUPS.append(("grab_sounds",
     "Player Sounds when enemy grabs",
@@ -402,6 +569,24 @@ GROUPS.append(("licker_presa",
     "Licker: presa anche da terra",
     "A terra, da vicino, il Licker sceglie a caso tra graffio, lingua e presa (prima la presa la faceva solo dal soffitto).",
     _LICKER))
+GROUPS.append(("zombie_vomito",
+    "Zombie: vomito anche in piano",
+    "Lo zombie vomita anche quando e' alla stessa altezza del personaggio, se e' vicino, oltre che sulle scale.",
+    _ZOMBIE))
+GROUPS.append(("pl_banco",
+    "Banco animazioni scelto per ogni personaggio",
+    "Ogni giocatore e NPC puo' usare il banco di animazioni di un altro personaggio, anche con lo stesso type.",
+    _BANCO))
+GROUPS.append(("fermo_l3",
+    "Fermo immagine con L3 (pausa senza menu)",
+    "In partita L3 mette il gioco in pausa come Select, ma senza menu: resta l'immagine ferma con l'HUD. Ripremendo L3 riparte. "
+    "Durante il fermo Select e gli altri tasti non fanno niente. Codice in 0x72B200-0x72B2FF, flag in RAM 0x342F20.",
+    _FREEZE))
+GROUPS.append(("menu_banco",
+    "1.DAT: scelta del banco nel menu del personaggio (L1/R1)",
+    "Nella scelta del personaggio L1/R1 cambiano il banco di animazioni del giocatore 1; la scritta PL mostra A (automatico) o 0-7 (pl00-pl07). "
+    "Va nell'1.DAT; serve il gruppo del banco nel 2.DAT.",
+    _MENU, MENU_FILE))
 
 # ---- tabella eventi da suoni.txt --------------------------------------------------------------------
 # riga: ID  fotogramma  evento [argomenti]      (# = commento; fotogramma = numero del fotogramma, parte da 0)
@@ -443,6 +628,24 @@ def write_suoni(buf, text):
     o = SND_TBL - BASE; n = TBL_END - SND_TBL
     out[o:o + n] = (tab + b"\0" * 8).ljust(n, b"\0")
     return out, msgs
+def read_suoni(buf):
+    """tabella eventi del 2.DAT -> (riepilogo, [righe nel formato di suoni.txt]); None per l'1.DAT"""
+    if module(buf) != b"game.bin": return None
+    if state(buf, "pl_anim") != "applied":
+        return "Tabella suoni: non attiva (manca il gruppo pl_anim)", []
+    names = {v: k for k, v in reversed(list(EVENTI.items()))}
+    righe = []
+    o = SND_TBL - BASE
+    while o + 8 <= TBL_END - BASE:
+        i, fr, t, a2, a3, _z = struct.unpack_from("<HHBBBB", buf, o)
+        if i == 0: break
+        if (t, a2, a3) in names: ev = names[(t, a2, a3)]
+        elif t == 1: ev = "voce 0x%X" % a3 + (" %d" % a2 if a2 else "")
+        else: ev = "# passo sconosciuto (varianti %d, base 0x%X)" % (a2, a3)
+        righe.append("0x%X  %d  %s" % (i, fr, ev))
+        o += 8
+    if not righe: return "Tabella suoni: vuota", []
+    return "Tabella suoni: %d eventi" % len(righe), righe
 EXCLUSIVE = []    # coppie di gruppi che scrivono sulle stesse righe (oggi nessuna)
 
 GROUP_IDS = [g[0] for g in GROUPS]
@@ -456,8 +659,14 @@ def _slice(buf, addr, n):
     o = addr - BASE
     return None if o < 0 or o + n > len(buf) else bytes(buf[o:o + n])
 
+def group_file(gid):
+    g = group(gid)
+    return g[4] if len(g) > 4 else b"game.bin"
+def module(buf): return bytes(buf[0x20:0x28])          # nome del modulo (8 caratteri: game.bin, demo.bin)
+
 def state(buf, gid):
-    """'orig' | 'applied' | 'partial' (alcuni byte gia' a posto) | 'conflict' | 'bad'"""
+    """'orig' | 'applied' | 'partial' (alcuni byte gia' a posto) | 'conflict' | 'bad' | 'other' (gruppo di un altro file)"""
+    if module(buf) != group_file(gid): return "other"
     ps = group(gid)[3]
     n_o = n_a = 0
     for p in ps:
@@ -473,7 +682,9 @@ def state(buf, gid):
     return "partial"
 
 def check_file(buf):
-    if len(buf) < 0x200000 or buf[:4] != b"MWo3": return "Non sembra un 2.DAT di Outbreak File 2 (intestazione MWo3 assente o file troppo corto)."
+    if buf[:4] != b"MWo3" or module(buf) not in (b"game.bin", MENU_FILE):
+        return "Non sembra il 2.DAT (game.bin) o l'1.DAT (demo.bin) di Outbreak File 2."
+    if module(buf) == b"game.bin" and len(buf) < 0x200000: return "2.DAT troppo corto."
     return None
 
 def apply(buf, want):
@@ -485,6 +696,9 @@ def apply(buf, want):
     for gid, on in want.items():
         st = state(out, gid)
         title = group(gid)[1]
+        if st == "other":
+            if on: msgs.append("non applicato (e' per l'altro file): " + title)
+            continue
         if st in ("conflict", "bad"):
             if on: bad.append(title)
             else: msgs.append("non toccato (byte diversi, es. scritti da un gruppo esclusivo): " + title)
@@ -513,7 +727,7 @@ def pnach_text(gids):
                     L.append("patch=1,EE,%08X,short,%04X" % (a + i, struct.unpack_from("<H", new, i)[0]))
     return "\n".join(L) + "\n"
 
-STATE_TXT = {"orig": "originale", "applied": "gia' applicata", "partial": "parziale (alcuni byte gia' applicati)", "conflict": "IN CONFLITTO (byte diversi)", "bad": "file troppo corto"}
+STATE_TXT = {"orig": "originale", "applied": "gia' applicata", "partial": "parziale (alcuni byte gia' applicati)", "conflict": "IN CONFLITTO (byte diversi)", "bad": "file troppo corto", "other": "(per l'altro file)"}
 
 # ---------------------------------------------------------------- riga di comando
 def cli(args):
@@ -543,8 +757,8 @@ def cli(args):
 def gui():
     import tkinter as tk
     from tkinter import filedialog, messagebox, scrolledtext
-    root = tk.Tk(); root.title("REOB patcher - Outbreak File 2 (2.DAT)")
-    root.geometry("760x640")
+    root = tk.Tk(); root.title("REOB patcher - Outbreak File 2 (2.DAT / 1.DAT)")
+    root.geometry("760x680")
     st = {"buf": None, "path": None, "suoni": None}
     pathvar = tk.StringVar(value="(nessun file)")
     suonivar = tk.StringVar(value="(nessun suoni.txt: la tabella eventi resta com'e')")
@@ -561,17 +775,17 @@ def gui():
             other = [b if a == gid else a for a, b in EXCLUSIVE if gid in (a, b)]
             if s == "conflict" and any(state(st["buf"], o) == "applied" for o in other):
                 stlab[gid].config(text="non usato: c'e' il gruppo esclusivo applicato", fg="#555"); continue
-            stlab[gid].config(text=STATE_TXT[s], fg={"orig": "#555", "applied": "#0a7a0a", "partial": "#b36b00", "conflict": "#c00000", "bad": "#c00000"}[s])
+            stlab[gid].config(text=STATE_TXT[s], fg={"orig": "#555", "applied": "#0a7a0a", "partial": "#b36b00", "conflict": "#c00000", "bad": "#c00000", "other": "#999"}[s])
 
     def openf():
-        p = filedialog.askopenfilename(title="Scegli il 2.DAT", filetypes=[("DAT", "*.DAT *.dat"), ("Tutti", "*.*")])
+        p = filedialog.askopenfilename(title="Scegli il 2.DAT o l'1.DAT", filetypes=[("DAT", "*.DAT *.dat"), ("Tutti", "*.*")])
         if not p: return
         buf = open(p, "rb").read(); e = check_file(buf)
         if e: messagebox.showerror("File non valido", e); return
         st["buf"], st["path"] = buf, p
         pathvar.set(p)
         for gid in GROUP_IDS: vars_[gid].set(state(buf, gid) in ("applied", "partial"))
-        refresh(); log("Aperto: %s (%d byte)" % (p, len(buf)))
+        refresh(); log("Aperto: %s (%d byte)" % (p, len(buf))); log_suoni(buf)
 
     def pick_suoni():
         p = filedialog.askopenfilename(title="Scegli suoni.txt", filetypes=[("Testo", "*.txt"), ("Tutti", "*.*")])
@@ -580,23 +794,39 @@ def gui():
         except ValueError as ex: messagebox.showerror("suoni.txt", str(ex)); return
         st["suoni"] = p; suonivar.set(p); log("suoni.txt: " + m[0])
 
+    def log_suoni(buf):
+        r = read_suoni(buf)
+        if r is None: return
+        log(r[0])
+        for riga in r[1]: log("   " + riga)
+
+    def export_suoni():
+        if st["buf"] is None: messagebox.showinfo("Manca il file", "Apri prima un 2.DAT."); return
+        r = read_suoni(st["buf"])
+        if r is None or not r[1]: messagebox.showinfo("Niente da esportare", r[0] if r else "Serve un 2.DAT."); return
+        p = filedialog.asksaveasfilename(title="Esporta la tabella in suoni.txt", defaultextension=".txt", initialfile="suoni_esportati.txt")
+        if not p: return
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("# esportato da %s\n# ID  fotogramma  evento\n" % os.path.basename(st["path"]) + "\n".join(r[1]) + "\n")
+        log("Esportata la tabella suoni: " + p)
+
     def wanted(): return {gid: vars_[gid].get() for gid in GROUP_IDS}
 
     def save():
-        if st["buf"] is None: messagebox.showinfo("Manca il file", "Apri prima un 2.DAT."); return
+        if st["buf"] is None: messagebox.showinfo("Manca il file", "Apri prima un 2.DAT o un 1.DAT."); return
         try:
             out, msgs = apply(st["buf"], wanted())
             if st["suoni"]:
                 out, m2 = write_suoni(out, open(st["suoni"], encoding="utf-8").read()); msgs += m2
         except ValueError as ex: messagebox.showerror("Conflitto", str(ex)); return
         base = os.path.splitext(os.path.basename(st["path"]))[0]
-        p = filedialog.asksaveasfilename(title="Salva il 2.DAT patchato", initialfile=base + "_patched.DAT", defaultextension=".DAT")
+        p = filedialog.asksaveasfilename(title="Salva il file patchato", initialfile=base + "_patched.DAT", defaultextension=".DAT")
         if not p: return
         if os.path.abspath(p) == os.path.abspath(st["path"]) and not messagebox.askyesno("Sovrascrivere?", "Stai per sovrascrivere il file originale. Continuare?"): return
         open(p, "wb").write(out)
         for m in msgs: log(m)
         log("Salvato: " + p)
-        st["buf"], st["path"] = bytes(out), p; pathvar.set(p); refresh()
+        st["buf"], st["path"] = bytes(out), p; pathvar.set(p); refresh(); log_suoni(st["buf"])
 
     def pnach():
         ids = [g for g in GROUP_IDS if vars_[g].get()]
@@ -606,14 +836,15 @@ def gui():
         open(p, "w").write(pnach_text(ids)); log("Esportato .pnach: " + p)
 
     top = tk.Frame(root); top.pack(fill="x", padx=10, pady=8)
-    tk.Button(top, text="Apri 2.DAT...", command=openf).pack(side="left")
+    tk.Button(top, text="Apri 2.DAT / 1.DAT...", command=openf).pack(side="left")
     tk.Label(top, textvariable=pathvar, anchor="w").pack(side="left", padx=10, fill="x", expand=True)
 
     sf = tk.Frame(root); sf.pack(fill="x", padx=10)
     tk.Button(sf, text="Tabella suoni (suoni.txt)...", command=pick_suoni).pack(side="left")
+    tk.Button(sf, text="Esporta tabella in suoni.txt...", command=export_suoni).pack(side="right")
     tk.Label(sf, textvariable=suonivar, anchor="w", fg="#444").pack(side="left", padx=10)
     box = tk.Frame(root); box.pack(fill="both", expand=False, padx=10)
-    for gid, title, desc, ps in GROUPS:
+    for gid, title, desc, ps, *_ in GROUPS:
         f = tk.Frame(box, bd=1, relief="groove"); f.pack(fill="x", pady=3)
         r1 = tk.Frame(f); r1.pack(fill="x")
         tk.Checkbutton(r1, text=title, variable=vars_[gid], font=("TkDefaultFont", 10, "bold")).pack(side="left")
@@ -621,7 +852,7 @@ def gui():
         tk.Label(f, text=desc, justify="left", wraplength=700, fg="#444").pack(anchor="w", padx=24, pady=(0, 4))
 
     bt = tk.Frame(root); bt.pack(fill="x", padx=10, pady=8)
-    tk.Button(bt, text="Applica e salva nuovo 2.DAT...", command=save).pack(side="left")
+    tk.Button(bt, text="Applica e salva nuovo file...", command=save).pack(side="left")
     tk.Button(bt, text="Esporta .pnach (gruppi spuntati)...", command=pnach).pack(side="left", padx=8)
     tk.Label(root, text="Una casella spuntata = patch presente nel file di uscita; tolta = patch rimossa (se c'era).", fg="#555").pack(anchor="w", padx=10)
     logbox = scrolledtext.ScrolledText(root, height=8, state="disabled"); logbox.pack(fill="both", expand=True, padx=10, pady=8)

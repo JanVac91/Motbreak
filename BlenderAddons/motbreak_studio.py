@@ -1,7 +1,7 @@
 bl_info = {
     "name": "PS2 BIN Animation Studio",
     "author": "CarlVercetti & Claude",
-    "version": (3, 6, 0),
+    "version": (3, 5, 0),
     "blender": (3, 0, 0),
     "location": "View3D > Sidebar > BIN Studio",
     "description": "Parse .bin (header + offset table + .mot blocks), preview animations on armature (players and monsters) and save edited keyframe values back into the .bin",
@@ -9,84 +9,16 @@ bl_info = {
 }
 
 import bpy
+import json
+import math
 import os
 import shutil
 import struct
-from bpy.props import StringProperty, IntProperty, BoolProperty, CollectionProperty, PointerProperty, EnumProperty
+from mathutils import Matrix, Vector
+from bpy.props import (StringProperty, IntProperty, BoolProperty, FloatProperty, CollectionProperty,
+                       PointerProperty, EnumProperty)
 from bpy.types import Panel, Operator, PropertyGroup, UIList
 from bpy_extras.io_utils import ExportHelper, ImportHelper
-
-# ============================================================
-# LOCATION FACCIALI (Node23-27) IN UNITA' DI GIOCO  - blocco condiviso v1
-# Nel gioco la location di sopracciglia, palpebre e mandibola e' la posizione
-# ASSOLUTA dell'osso rispetto al padre (Node22), in unita' di gioco: raw / 16,
-# come tutte le altre location. In Blender si mostra come scarto dalla posa a
-# riposo:  blender = raw/16 - riposo   ;   raw = round((blender + riposo) * 16)
-# Le action con  action["face_units"] == "game"  usano questa regola. Le action
-# senza etichetta sono quelle vecchie (raw / -256, palpebre raw / -512) e
-# vengono ancora esportate con la regola vecchia: escono identiche a prima.
-# ============================================================
-
-FACE_LOC_NODES = (23, 24, 25, 26, 27)
-FACE_LOC_DIV = 16.0
-FACE_LEGACY_DIV = {23: -256.0, 24: -512.0, 25: -256.0, 26: -512.0, 27: -256.0}
-FACE_REST_STD = {                 # offset dal padre (Node22) nello scheletro standard (t-pose.bvh)
-    23: (3.0, 7.446762, 8.0),
-    24: (3.054706, 6.600006, 7.983146),
-    25: (-3.0, 7.446762, 8.0),
-    26: (-3.0, 6.600006, 8.0),
-    27: (0.0, 2.459518, 0.736459),
-}
-FACE_UNITS_KEY = "face_units"
-FACE_UNITS_GAME = "game"
-
-
-def is_face_loc(node_idx, prop):
-    return node_idx in FACE_LOC_NODES and prop == "location"
-
-
-def face_rest(arm, node_idx):
-    """Posizione a riposo (X, Y, Z) di NodeN rispetto al padre, in unita' di gioco: letta dal rig,
-    altrimenti (osso mancante o misure fuori scala) quella dello scheletro standard."""
-    try:
-        b = arm.data.bones.get(f"Node{node_idx}") if arm is not None and arm.type == 'ARMATURE' else None
-        if b is not None and b.parent is not None:
-            d = b.head_local - b.parent.head_local
-            if 1.0 < d.length < 40.0:
-                return (float(d.x), float(d.y), float(d.z))
-    except Exception:
-        pass
-    return FACE_REST_STD[node_idx]
-
-
-def action_face_game(action):
-    """True se l'action usa le location facciali in unita' di gioco (formato nuovo)."""
-    try:
-        return action is not None and action.get(FACE_UNITS_KEY) == FACE_UNITS_GAME
-    except Exception:
-        return False
-
-
-def mark_face_game(action):
-    if action is not None:
-        action[FACE_UNITS_KEY] = FACE_UNITS_GAME
-
-
-def face_decode(node_idx, idx, raw_or_float, is_float, rest):
-    """Valore del file -> valore Blender (formato nuovo). rest = face_rest(...)."""
-    game = float(raw_or_float) if is_float else raw_or_float / FACE_LOC_DIV
-    return game - rest[idx]
-
-
-def face_tangent_decode(c, is_float):
-    """Tangente del file (per frame) -> pendenza Blender (unita' per frame)."""
-    return float(c) if is_float else c / FACE_LOC_DIV
-
-
-def face_encode(idx, value, is_float, rest):
-    """Valore Blender (formato nuovo) -> valore del file (float o int16 non ancora arrotondato)."""
-    game = value + rest[idx]
-    return game if is_float else game * FACE_LOC_DIV
 
 # ============================================================
 # LETTURA .BIN (formato semplice: header + tabella offset + .mot)
@@ -515,10 +447,9 @@ def apply_mot_bytes(data, arm, node_starts=None):
                         if t_id in TRACK_TYPES:
                             prop, idx = TRACK_TYPES[t_id]
 
-                            face_game = (not monster) and is_face_loc(node_idx, prop)
-                            if face_game:
-                                div = FACE_LOC_DIV            # unita' di gioco (scarto dalla posa a riposo)
-                                face_rest_v = face_rest(arm, node_idx)[idx]
+                            is_facial = (not monster) and 23 <= node_idx <= 27
+                            if is_facial and prop == "location":
+                                div = -(FACE_PRECISION_ALT if node_idx in (24, 26) else FACE_PRECISION)
                             elif prop == "scale":
                                 div = SCL_PRECISION
                             elif prop == "location":
@@ -549,8 +480,6 @@ def apply_mot_bytes(data, arm, node_starts=None):
                                     f_val = val / div
 
                                 write_val = f_val
-                                if face_game:
-                                    write_val = f_val - face_rest_v
                                 if is_hd and prop == "location" and idx == 1 and node_name == "Node2":
                                     write_val = f_val - node2_y_offset
 
@@ -604,8 +533,6 @@ def apply_mot_bytes(data, arm, node_starts=None):
     if arm.animation_data and arm.animation_data.action:
         arm.animation_data.action["capcom_loop"]       = file_has_loop
         arm.animation_data.action["capcom_loop_frame"] = file_loop_frame
-        if not monster:
-            mark_face_game(arm.animation_data.action)     # location del viso in unita' di gioco
 
     return True, global_max_frame
 
@@ -641,9 +568,7 @@ def _clamp_i16(v):
     return max(-32768, min(32767, int(round(v))))
 
 
-def _div_for(node_idx, prop, face_game=False):
-    if face_game and is_face_loc(node_idx, prop):
-        return FACE_LOC_DIV
+def _div_for(node_idx, prop):
     if 23 <= node_idx <= 27 and prop == "location":
         return -(FACE_PRECISION_ALT if node_idx in (24, 26) else FACE_PRECISION)
     if prop == "scale":
@@ -671,7 +596,6 @@ class _RebuildCtx:
             b2 = arm.data.bones.get("Node2")
             if b2:
                 self.node2_y_offset = b2.head_local.y
-        self.face_game = action_face_game(self.action)   # location del viso in unita' di gioco
         self._cache = {}
         self.warnings = []
         self.keys_before = 0
@@ -709,15 +633,7 @@ class _RebuildCtx:
         # Ripristina l'offset visivo di Node2.LOC_Y (modelli HD)
         if self.is_hd and prop == "location" and idx == 1 and node_name == "Node2":
             v += self.node2_y_offset
-        # formato nuovo: torna alla posizione assoluta del viso (scarto + riposo)
-        if self.face_game and prop == "location" and node_name.startswith("Node"):
-            n = int(node_name[4:])
-            if n in FACE_LOC_NODES:
-                v += face_rest(self.arm, n)[idx]
         return v
-
-    def div(self, node_idx, prop):
-        return _div_for(node_idx, prop, self.face_game)
 
 
 def _is_default_constant(prop, keys):
@@ -788,7 +704,7 @@ def _rebuild_node(ctx, data, node_pos, node_end, n_type, n_sub, node_idx):
                 fmt = (t_type >> 16) & 0xFF
                 used = 12 + t_keys * _kf_size(fmt)
                 tail = bytes(data[tpos + used: tpos + tsize]) if tsize > used else b""
-                kb = _encode_keys(ctx, fmt, keys, node_name, prop, idx, ctx.div(node_idx, prop))
+                kb = _encode_keys(ctx, fmt, keys, node_name, prop, idx, _div_for(node_idx, prop))
                 final.append((t_id, _make_track(t_type, len(keys), kb, tail)))
                 ctx.keys_after += len(keys)
                 continue
@@ -808,7 +724,7 @@ def _rebuild_node(ctx, data, node_pos, node_end, n_type, n_sub, node_idx):
         if _is_default_constant(prop, keys):
             ctx.tracks_const_skipped += 1
             continue
-        kb = _encode_keys(ctx, ctx.new_fmt, keys, node_name, prop, idx, ctx.div(node_idx, prop))
+        kb = _encode_keys(ctx, ctx.new_fmt, keys, node_name, prop, idx, _div_for(node_idx, prop))
         t_type = 0x80000000 | (ctx.new_fmt << 16) | t_id
         pos = len(final)
         for i, (eid, _b) in enumerate(final):
@@ -918,7 +834,7 @@ def _build_new_section(ctx, slot, loop_bytes, frame_start, frame_end):
                     nkeys = 2
                 else:
                     kb = _encode_keys(ctx, ctx.new_fmt, keys, node_name, prop, idx,
-                                      ctx.div(node_idx, prop))
+                                      _div_for(node_idx, prop))
                     nkeys = len(keys)
                     real = True
                     ctx.tracks_new += 1
@@ -941,6 +857,12 @@ def _build_new_section(ctx, slot, loop_bytes, frame_start, frame_end):
 
 
 def _get_active_armature():
+    try:
+        ply = bpy.context.scene.bin_studio.ply_arm
+    except Exception:
+        ply = None
+    if ply is not None and ply.type == 'ARMATURE':
+        return ply                      # scena player + mostro: il player e' quello scelto, non quello selezionato
     obj = bpy.context.active_object
     if obj and obj.type == 'ARMATURE':
         return obj
@@ -989,6 +911,168 @@ def _on_row_selection2(self, context):
         bpy.ops.binstudio.load_motion_row2()
     except Exception as e:
         print("[BIN Studio] Errore anteprima bin secondario:", e)
+
+
+# ============================================================
+# SCENA PLAYER + MOSTRO
+# Il player e' l'armatura / il bin del pannello principale (con tutte le modifiche e il salvataggio).
+# Il mostro ha il suo bin, la sua armatura e la sua animazione sulla stessa timeline.
+# ============================================================
+
+MON_ENTRIES = None      # entry del bin del mostro
+MON_BIN     = None      # bytes del bin del mostro (sola lettura)
+_SCENE_BASE_KEY   = "bs_scene_base"      # posa di partenza dell'oggetto mostro {"loc", "rot"}
+_SCENE_OFFSET_KEY = "bs_scene_offset"    # ritardo gia' applicato ai keyframe dell'azione del mostro
+
+
+def _poll_armature(_self, obj):
+    return obj.type == 'ARMATURE'
+
+
+def _fcurves_of(action, arm):
+    if hasattr(action, "fcurves"):
+        try:
+            return list(action.fcurves)
+        except Exception:
+            pass
+    out = []
+    slot = getattr(arm.animation_data, "action_slot", None) if arm and arm.animation_data else None
+    for layer in getattr(action, "layers", []):
+        for strip in layer.strips:
+            cb = strip.channelbag(slot) if (slot is not None and hasattr(strip, "channelbag")) else None
+            if cb is not None:
+                out.extend(cb.fcurves)
+    return out
+
+
+def _action_of(arm):
+    return arm.animation_data.action if arm and arm.animation_data and arm.animation_data.action else None
+
+
+def _shift_action(arm, action, delta):
+    """Sposta nel tempo tutti i keyframe (e le maniglie) dell'azione di 'delta' frame."""
+    if not delta:
+        return
+    for fc in _fcurves_of(action, arm):
+        for kp in fc.keyframe_points:
+            kp.co[0] += delta
+            kp.handle_left[0] += delta
+            kp.handle_right[0] += delta
+        fc.update()
+
+
+def _set_cycles(arm, on):
+    """Loop dell'anteprima: modificatore Cycles su ogni curva (non tocca i keyframe)."""
+    action = _action_of(arm)
+    if not action:
+        return
+    for fc in _fcurves_of(action, arm):
+        have = [m for m in fc.modifiers if m.type == 'CYCLES']
+        if on and not have:
+            fc.modifiers.new('CYCLES')
+        elif not on:
+            for m in have:
+                fc.modifiers.remove(m)
+
+
+def _sync_range(context):
+    """Timeline unica: dal frame piu' basso di partenza al frame finale piu' lungo tra player e mostro."""
+    props = context.scene.bin_studio
+    starts, ends = [0], [1]
+    for arm in (_get_active_armature(), props.mon_arm):
+        act = _action_of(arm)
+        if act:
+            fr = act.frame_range
+            starts.append(int(math.floor(fr[0])))
+            ends.append(int(math.ceil(fr[1])))
+    sc = context.scene
+    sc.frame_start = min(starts)
+    sc.frame_end = max(ends)
+
+
+def _scene_base(obj):
+    raw = obj.get(_SCENE_BASE_KEY)
+    if raw:
+        d = json.loads(raw)
+        return Vector(d["loc"]), Matrix(d["rot"])
+    loc = obj.location.copy()
+    rot = obj.matrix_basis.to_quaternion().to_matrix()
+    obj[_SCENE_BASE_KEY] = json.dumps({"loc": list(loc), "rot": [list(r) for r in rot]})
+    return loc, rot
+
+
+def _apply_mon_transform(self, context):
+    obj = self.mon_arm
+    if obj is None or getattr(context.scene, "bin_studio_loading", False):
+        return
+    loc, rot = _scene_base(obj)
+    obj.location = loc + Vector((self.mon_x, self.mon_y, self.mon_z))
+    R = Matrix.Rotation(self.mon_rot, 3, 'Z') @ rot
+    if obj.rotation_mode == 'QUATERNION':
+        obj.rotation_quaternion = R.to_quaternion()
+    elif obj.rotation_mode == 'AXIS_ANGLE':
+        q = R.to_quaternion()
+        ax, ang = q.to_axis_angle()
+        obj.rotation_axis_angle = (ang, ax.x, ax.y, ax.z)
+    else:
+        obj.rotation_euler = R.to_euler(obj.rotation_mode)
+
+
+def _mon_arm_changed(self, context):
+    if self.mon_arm is not None:
+        _scene_base(self.mon_arm)
+        _apply_mon_transform(self, context)
+        _mon_apply_loaded_state(context)
+
+
+def _mon_offset_changed(self, context):
+    obj, act = self.mon_arm, _action_of(self.mon_arm)
+    if obj is None or act is None:
+        return
+    old = int(act.get(_SCENE_OFFSET_KEY, 0))
+    if old != self.mon_offset:
+        _shift_action(obj, act, self.mon_offset - old)
+        act[_SCENE_OFFSET_KEY] = int(self.mon_offset)
+        _sync_range(context)
+        context.scene.frame_set(context.scene.frame_current)
+
+
+def _loop_changed(self, context):
+    if getattr(context.scene, "bin_studio_loading", False):
+        return
+    _set_cycles(_get_active_armature(), self.ply_loop)
+    _set_cycles(self.mon_arm, self.mon_loop)
+    context.scene.frame_set(context.scene.frame_current)
+
+
+def _mon_apply_loaded_state(context):
+    """Dopo aver caricato un'animazione sul mostro: ritardo, loop, timeline unica."""
+    props = context.scene.bin_studio
+    act = _action_of(props.mon_arm)
+    if act is not None:
+        if props.mon_offset and int(act.get(_SCENE_OFFSET_KEY, 0)) != props.mon_offset:
+            _shift_action(props.mon_arm, act, props.mon_offset)
+            act[_SCENE_OFFSET_KEY] = int(props.mon_offset)
+        _set_cycles(props.mon_arm, props.mon_loop)
+    _sync_range(context)
+
+
+def _after_player_load(context):
+    """Dopo aver caricato un'animazione sul player: loop e timeline unica (se c'e' un mostro)."""
+    props = context.scene.bin_studio
+    if props.ply_loop:
+        _set_cycles(_get_active_armature(), True)
+    if props.mon_arm is not None:
+        _sync_range(context)
+
+
+def _on_mon_row_selection(self, context):
+    if getattr(context.scene, "bin_studio_loading", False):
+        return
+    try:
+        bpy.ops.binstudio.mon_load_row()
+    except Exception as e:
+        print("[BIN Studio] Errore caricamento animazione del mostro:", e)
 
 
 class BINSTUDIO_UL_rows(UIList):
@@ -1054,25 +1138,39 @@ class BINStudioProps(PropertyGroup):
         description="Frame a cui l'animazione torna quando arriva alla fine (loopFrame nell'header dei blocchi)",
         default=0, min=0,
     )
+    # --- scena player + mostro ---
+    ply_arm: PointerProperty(
+        name="Player", type=bpy.types.Object, poll=_poll_armature,
+        description="Armatura del player: e' quella che usano il bin principale e tutti i comandi di modifica "
+                    "(se vuoto, resta l'armatura selezionata)")
+    mon_arm: PointerProperty(
+        name="Mostro", type=bpy.types.Object, poll=_poll_armature, update=_mon_arm_changed,
+        description="Armatura del mostro")
+    mon_bin_path: StringProperty(name="Bin del mostro", subtype='FILE_PATH',
+                                 description="Bin del mostro (emNN) o di un altro personaggio")
+    mon_rows: CollectionProperty(type=BINRowItem)
+    mon_index: IntProperty(default=0, update=_on_mon_row_selection)
+    mon_x: FloatProperty(name="X", default=0.0, min=-100.0, max=100.0, step=10, update=_apply_mon_transform,
+                         description="Spostamento del mostro (X del mondo)")
+    mon_y: FloatProperty(name="Y", default=0.0, min=-100.0, max=100.0, step=10, update=_apply_mon_transform,
+                         description="Spostamento del mostro (Y del mondo)")
+    mon_z: FloatProperty(name="Z", default=0.0, min=-100.0, max=100.0, step=10, update=_apply_mon_transform,
+                         description="Spostamento del mostro (altezza)")
+    mon_rot: FloatProperty(name="Rotazione", default=0.0, subtype='ANGLE', unit='ROTATION',
+                           min=-math.pi * 2, max=math.pi * 2, update=_apply_mon_transform,
+                           description="Rotazione del mostro attorno all'asse verticale")
+    mon_offset: IntProperty(name="Ritardo mostro", default=0, min=0, max=600, update=_mon_offset_changed,
+                            description="Frame di ritardo con cui parte l'animazione del mostro (il player parte a 0). "
+                                        "La timeline di Blender non parte prima di 0, quindi non si puo' anticipare il mostro")
+    ply_loop: BoolProperty(name="Loop player", default=False, update=_loop_changed,
+                           description="Ripete l'animazione del player (solo anteprima, non cambia il .bin)")
+    mon_loop: BoolProperty(name="Loop mostro", default=False, update=_loop_changed,
+                           description="Ripete l'animazione del mostro (solo anteprima)")
+
     delete_slot: EnumProperty(
         name="Blocco",
         description="Blocco dell'animazione in anteprima da eliminare",
         items=lambda self, context: _delete_block_items(self, context),
-    )
-    face_src: EnumProperty(
-        name="Face da",
-        description="Animazione dello stesso bin da cui prendere il face",
-        items=lambda self, context: _face_src_items(self, context),
-    )
-    face_mode: EnumProperty(
-        name="Modo",
-        items=[
-            ('LINK', "Collega", "Lo slot face punta allo stesso blocco dell'altra animazione (condiviso, il file "
-                                "non cresce; modificandolo cambia in entrambe)"),
-            ('COPY', "Copia", "Duplica il blocco in coda al file, con il loop dell'animazione in anteprima "
-                              "(indipendente)"),
-        ],
-        default='LINK',
     )
     replace_scope: EnumProperty(
         name="Sostituisci",
@@ -1553,6 +1651,7 @@ class BINSTUDIO_OT_load_motion_row(Operator):
 
         SHOWING_SRC = False
         _sync_loop_props(props, entry)
+        _after_player_load(context)
         self.report({'INFO'}, f"{entry['label']}: {max_frame} frames")
         return {'FINISHED'}
 
@@ -1675,299 +1774,6 @@ class BINSTUDIO_OT_save_anim(Operator):
         self.report({'INFO'}, " | ".join(parts))
         if warnings:
             self.report({'WARNING'}, " | ".join(warnings[:6]))
-        return {'FINISHED'}
-
-
-# ============================================================
-# NEW FACE: blocco face per un'animazione che non ce l'ha
-# ============================================================
-
-# viso neutro (unita' di gioco, valori tipici dei blocchi originali): (nodo, track_id, valore)
-NEUTRAL_FACE = {
-    23: [(0x040, 3.0), (0x080, 7.5), (0x100, 8.0)],
-    24: [(0x040, 3.0), (0x080, 7.0), (0x100, 8.0)],
-    25: [(0x040, -3.0), (0x080, 7.5), (0x100, 8.0)],
-    26: [(0x040, -3.0), (0x080, 7.0), (0x100, 8.0)],
-    27: [(0x008, 0.0)],
-}
-
-
-def _entry_max_frame(data):
-    """Ultimo frame usato dalle chiavi di un'animazione (byte concatenati dei blocchi)."""
-    mx, pos = 0, 0
-    while pos + 20 <= len(data):
-        h_type, h_count, h_size = struct.unpack_from("<III", data, pos)
-        if h_type not in BLOCK_TYPES or h_size < 20 or pos + h_size > len(data):
-            break
-        node_pos, end = pos + 20, pos + h_size
-        for _ in range(h_count & 0xFF):
-            if node_pos + 12 > end:
-                break
-            n_type, n_sub, n_size = struct.unpack_from("<III", data, node_pos)
-            tp = node_pos + 12
-            if n_type >= 0x80000000:
-                for _ in range(n_sub):
-                    if tp + 12 > end:
-                        break
-                    t_type, t_keys, t_size = struct.unpack_from("<III", data, tp)
-                    fmt = (t_type >> 16) & 0xFF
-                    ks = _kf_size(fmt)
-                    for k in range(t_keys):
-                        kp = tp + 12 + k * ks
-                        if kp + ks > end:
-                            break
-                        if fmt == 0x22:
-                            mx = max(mx, int(struct.unpack_from("<f", data, kp + 4)[0]))
-                        else:
-                            mx = max(mx, struct.unpack_from("<h", data, kp + 2)[0])
-                    tp += t_size if t_size >= 12 else 12
-            node_pos += n_size if n_size > 0 else 4
-        pos += h_size
-    return mx
-
-
-def build_neutral_face(block_type, last_frame, loop_bytes):
-    """Blocco face (0x06, Node22-27) con il viso neutro: 2 chiavi per canale (frame 0 e ultimo)."""
-    use_float = block_type == 0x80000001
-    fmt = 0x22 if use_float else 0x12
-    last = max(1, int(last_frame))
-    body = bytearray(EMPTY_NODE)                       # Node22 (occhi): mai animato nel gioco
-    for n in range(23, 28):
-        tracks, flags = bytearray(), 0
-        for tid, val in NEUTRAL_FACE[n]:
-            prop = TRACK_TYPES[tid][0]
-            if use_float:
-                kb = struct.pack("<ffff", val, 0.0, 0.0, 0.0) + struct.pack("<ffff", val, float(last), 0.0, 0.0)
-            else:
-                raw = _clamp_i16(val * (FACE_LOC_DIV if prop == "location" else ROT_PRECISION))
-                kb = struct.pack("<hhhh", raw, 0, 0, 0) + struct.pack("<hhhh", raw, _clamp_i16(last), 0, 0)
-            tracks += _make_track(0x80000000 | (fmt << 16) | tid, 2, kb)
-            flags |= tid
-        body += struct.pack("<III", 0x80000000 | flags, len(NEUTRAL_FACE[n]), 12 + len(tracks)) + tracks
-    return struct.pack("<III", block_type, 0x06, 20 + len(body)) + loop_bytes + bytes(body)
-
-
-def _has_face_curves(arm):
-    action = arm.animation_data.action if (arm and arm.animation_data) else None
-    if not action:
-        return False
-    heads = tuple(f'pose.bones["Node{n}"].' for n in range(22, 28))
-    return any(fc.data_path.startswith(heads) and len(fc.keyframe_points) for fc in action.fcurves)
-
-
-class BINSTUDIO_OT_new_face(Operator):
-    bl_idname = "binstudio.new_face"
-    bl_label = "New face"
-    bl_description = (
-        "Crea il blocco face per l'animazione in anteprima, se non ce l'ha: usa i keyframe del viso "
-        "presenti sul rig (es. fatti con OB Face), altrimenti un viso neutro (sopracciglia 7.5, "
-        "palpebre 7.0, bocca chiusa). Il blocco va in coda al file. Temporaneo: il file su disco non viene toccato"
-    )
-
-    def execute(self, context):
-        props = context.scene.bin_studio
-        if not CACHED_ENTRIES or CACHED_BIN is None or not props.rows:
-            self.report({'ERROR'}, "Nessun .bin caricato.")
-            return {'CANCELLED'}
-        if _show_src_guard(self) or _monster_guard(self):
-            return {'CANCELLED'}
-        idx = max(0, min(props.row_index, len(CACHED_ENTRIES) - 1))
-        entry = CACHED_ENTRIES[idx]
-        row = entry["table_row"]
-        if "face" in _entry_parts(entry):
-            self.report({'WARNING'}, f"{entry['label']}: ha gia' un blocco face.")
-            return {'CANCELLED'}
-        if not all(CACHED_BIN[p + 4] in KNOWN_SECTION_BYTES for p, _s in entry["blocks"]):
-            self.report({'ERROR'}, "Animazione di tipo non gestito.")
-            return {'CANCELLED'}
-        if _read_slot(row, 2) not in (0, 0xFFFFFFFF):
-            self.report({'ERROR'}, "Lo slot face della riga e' occupato da un altro blocco.")
-            return {'CANCELLED'}
-
-        first_ptr = entry["blocks"][0][0]
-        loop_bytes = bytes(CACHED_BIN[first_ptr + 12:first_ptr + 20])
-        block_type = _block_type(entry["bytes"])
-        last = _entry_max_frame(entry["bytes"])
-        arm = _get_active_armature()
-
-        block, source = None, "viso neutro"
-        if arm and _has_face_curves(arm):
-            ctx = _RebuildCtx(arm)
-            ctx.block_type = block_type
-            ctx.new_fmt = 0x22 if block_type == 0x80000001 else NEW_TRACK_FMT
-            block = _build_new_section(ctx, 2, loop_bytes, 0, last)
-            source = "keyframe del rig" + ("" if ctx.face_game else " (scala vecchia)")
-        if block is None:
-            block, source = build_neutral_face(block_type, last, loop_bytes), "viso neutro"
-
-        label = entry["label"]
-        try:
-            _apply_edits({}, {2: block}, row, entry)
-        except ValueError as ex:
-            self.report({'ERROR'}, f"New face annullato: {ex}")
-            return {'CANCELLED'}
-        props.rows[idx].modified = True
-        for i, e in enumerate(CACHED_ENTRIES):
-            if i < len(props.rows):
-                _set_row(props.rows[i], e)
-        self.report({'INFO'}, f"{label}: blocco face creato ({source}, {len(block)} byte, frame 0-{last}) "
-                              f"@0x{entry['blocks'][entry['block_slots'].index(2)][0]:X}")
-        if source == "viso neutro":
-            try:
-                bpy.ops.binstudio.load_motion_row()
-            except Exception as ex:
-                self.report({'WARNING'}, f"Blocco creato ma anteprima non ricaricata: {ex}")
-        return {'FINISHED'}
-
-
-# ============================================================
-# ASSEGNA FACE: il face di un'animazione a un'altra dello stesso bin
-# ============================================================
-
-_FACE_SRC_ITEMS = [("-1", "(nessuna animazione con face)", "")]
-
-
-def _face_of(e):
-    """(slot, ptr, size) del blocco face dell'animazione, o None."""
-    for slot, part, (ptr, size) in zip(e["block_slots"], _entry_parts(e), e["blocks"]):
-        if part == "face":
-            return slot, ptr, size
-    return None
-
-
-def _face_src_items(self, context):
-    global _FACE_SRC_ITEMS
-    items = []
-    try:
-        props = context.scene.bin_studio
-        if CACHED_ENTRIES and CACHED_BIN is not None and not _is_monster(CACHED_ENTRIES):
-            cur = max(0, min(props.row_index, len(CACHED_ENTRIES) - 1))
-            cur_face = _face_of(CACHED_ENTRIES[cur])
-            for i, e in enumerate(CACHED_ENTRIES):
-                f = _face_of(e)
-                if i == cur or f is None:
-                    continue
-                same = "  [gia' collegato]" if cur_face and cur_face[1] == f[1] else ""
-                items.append((str(i), f"{e['label']} - face @0x{f[1]:X}{same}",
-                              f"Face di {e['label']}: {f[2]} byte, ultimo frame {_entry_max_frame(bytes(CACHED_BIN[f[1]:f[1] + f[2]]))}"))
-    except Exception:
-        items = []
-    _FACE_SRC_ITEMS = items or [("-1", "(nessuna animazione con face)", "")]
-    return _FACE_SRC_ITEMS
-
-
-def assign_face(dst_idx, src_idx, mode):
-    """
-    Il face di CACHED_ENTRIES[src_idx] va a CACHED_ENTRIES[dst_idx].
-    LINK: lo slot face di dst punta allo stesso blocco (condiviso). COPY: copia in coda al file con il
-    loop di dst. Il face vecchio di dst viene tolto dal file se nessun'altra animazione lo usa,
-    altrimenti si scollega solo il puntatore. Ritorna un dict con l'esito. ValueError se non si puo'.
-    """
-    dst, src = CACHED_ENTRIES[dst_idx], CACHED_ENTRIES[src_idx]
-    if dst.get("monster") or src.get("monster"):
-        raise ValueError(MONSTER_MSG)
-    if dst_idx == src_idx:
-        raise ValueError("scegli un'altra animazione")
-    sf = _face_of(src)
-    if sf is None:
-        raise ValueError("l'animazione scelta non ha un blocco face")
-    if not all(CACHED_BIN[p + 4] in KNOWN_SECTION_BYTES for p, _s in dst["blocks"]):
-        raise ValueError("animazione di tipo non gestito")
-    _s_slot, s_ptr, s_size = sf
-    row = dst["table_row"]
-    old = _face_of(dst)
-    if old is not None:
-        slot, o_ptr, o_size = old
-        if _read_slot(row, slot) != o_ptr:
-            raise ValueError("la tabella non corrisponde al blocco: operazione annullata")
-        if mode == 'LINK' and o_ptr == s_ptr:
-            return {"already": True}
-    else:
-        slot, o_ptr, o_size = 2, None, 0
-        if _read_slot(row, 2) not in (0, 0xFFFFFFFF):
-            raise ValueError("lo slot face della riga e' occupato da un altro blocco")
-
-    src_block = bytes(CACHED_BIN[s_ptr:s_ptr + s_size])
-    others = [(p, sz) for (p, sz), part in zip(dst["blocks"], _entry_parts(dst)) if part != "face"]
-    old_shared = o_ptr is not None and _table_cell_counts().get(o_ptr, 0) > 1
-    remove_old = {o_ptr: (o_size, b"")} if (o_ptr is not None and not old_shared) else {}
-    dst_last = max((_entry_max_frame(bytes(CACHED_BIN[p:p + sz])) for p, sz in others), default=None)
-    src_last = _entry_max_frame(src_block)
-
-    if mode == 'LINK':
-        struct.pack_into("<I", CACHED_BIN, CACHED_DESC_START + 20 * row + 4 * slot, s_ptr)
-        pairs = [(sl, b) for sl, b in zip(dst["block_slots"], dst["blocks"]) if sl != slot]
-        pairs.append((slot, (s_ptr, s_size)))
-        pairs.sort(key=lambda t: t[0])
-        dst["block_slots"] = [sl for sl, _b in pairs]
-        dst["blocks"] = [b for _sl, b in pairs]
-        dst["section_count"] = len(pairs)
-        if remove_old:
-            _apply_edits(remove_old, {}, row, dst)       # face vecchio non piu' usato: via dal file
-        else:
-            _rebuild_entry_bytes(dst)
-    else:
-        newb = src_block
-        if others:
-            lp = bytes(CACHED_BIN[others[0][0] + 12:others[0][0] + 20])
-            newb = src_block[:12] + lp + src_block[20:]
-        _apply_edits(remove_old, {slot: newb}, row, dst)
-    return {"already": False, "slot": slot, "old": o_ptr is not None, "old_shared": old_shared,
-            "removed": o_size if remove_old else 0, "src_last": src_last, "dst_last": dst_last,
-            "size": s_size}
-
-
-class BINSTUDIO_OT_assign_face(Operator):
-    bl_idname = "binstudio.assign_face"
-    bl_label = "Assegna face"
-    bl_description = (
-        "Da' all'animazione in anteprima il face dell'animazione scelta nel menu (stesso bin). "
-        "Collega: stesso blocco, condiviso. Copia: blocco duplicato e indipendente. Il face vecchio "
-        "viene tolto dal file se non lo usa nessun'altra animazione. Temporaneo: il file su disco non viene toccato"
-    )
-
-    def execute(self, context):
-        props = context.scene.bin_studio
-        if not CACHED_ENTRIES or CACHED_BIN is None or not props.rows:
-            self.report({'ERROR'}, "Nessun .bin caricato.")
-            return {'CANCELLED'}
-        if _show_src_guard(self) or _monster_guard(self):
-            return {'CANCELLED'}
-        try:
-            src_idx = int(props.face_src)
-        except (TypeError, ValueError):
-            src_idx = -1
-        if not (0 <= src_idx < len(CACHED_ENTRIES)):
-            self.report({'ERROR'}, "Scegli l'animazione da cui prendere il face.")
-            return {'CANCELLED'}
-        dst_idx = max(0, min(props.row_index, len(CACHED_ENTRIES) - 1))
-        dst_label, src_label = CACHED_ENTRIES[dst_idx]["label"], CACHED_ENTRIES[src_idx]["label"]
-        try:
-            info = assign_face(dst_idx, src_idx, props.face_mode)
-        except ValueError as ex:
-            self.report({'ERROR'}, f"Assegna face annullato: {ex}")
-            return {'CANCELLED'}
-        if info["already"]:
-            self.report({'INFO'}, f"{dst_label}: usa gia' il face di {src_label}.")
-            return {'FINISHED'}
-
-        props.rows[dst_idx].modified = True
-        for i, e in enumerate(CACHED_ENTRIES):
-            if i < len(props.rows):
-                _set_row(props.rows[i], e)
-        how = "collegato (condiviso)" if props.face_mode == 'LINK' else f"copiato ({info['size']} byte in coda)"
-        msg = f"{dst_label} <- face di {src_label}: {how}"
-        if info["old"]:
-            msg += (" | face vecchio scollegato (usato da altre animazioni)" if info["old_shared"]
-                    else f" | face vecchio tolto dal file ({info['removed']} byte)")
-        self.report({'INFO'}, msg)
-        if info["dst_last"] is not None and info["src_last"] != info["dst_last"]:
-            self.report({'WARNING'}, f"Durate diverse: il face arriva al frame {info['src_last']}, "
-                                     f"l'animazione al frame {info['dst_last']}.")
-        try:
-            bpy.ops.binstudio.load_motion_row()
-        except Exception as ex:
-            self.report({'WARNING'}, f"Face assegnato ma anteprima non ricaricata: {ex}")
         return {'FINISHED'}
 
 
@@ -2213,6 +2019,7 @@ class BINSTUDIO_OT_load_motion_row2(Operator):
             return {'CANCELLED'}
 
         SHOWING_SRC = True
+        _after_player_load(context)
         self.report({'INFO'}, f"[secondario] {entry['label']}: {max_frame} frames")
         return {'FINISHED'}
 
@@ -2792,6 +2599,143 @@ class BINSTUDIO_OT_extract_face(Operator, ExportHelper):
         return {'FINISHED'}
 
 
+class BINSTUDIO_OT_mon_load_bin(Operator):
+    bl_idname = "binstudio.mon_load_bin"
+    bl_label  = "Analizza bin del mostro"
+
+    def execute(self, context):
+        global MON_ENTRIES, MON_BIN
+        props = context.scene.bin_studio
+        path = bpy.path.abspath(props.mon_bin_path)
+        if not os.path.isfile(path):
+            self.report({'ERROR'}, "Seleziona un file .bin valido per il mostro.")
+            return {'CANCELLED'}
+        result = read_bin_entries(path)
+        if not result:
+            self.report({'ERROR'}, "Nessuna animazione trovata in questo .bin.")
+            return {'CANCELLED'}
+        MON_ENTRIES, MON_BIN = result[0], result[1]
+        context.scene.bin_studio_loading = True
+        try:
+            props.mon_rows.clear()
+            for e in MON_ENTRIES:
+                item = props.mon_rows.add()
+                _set_row(item, e)
+                item.row_index = e["table_row"] if e["table_row"] is not None else -1
+            props.mon_index = 0
+        finally:
+            context.scene.bin_studio_loading = False
+        self.report({'INFO'}, f"Mostro: {len(MON_ENTRIES)} animazioni")
+        if props.mon_arm is not None:
+            bpy.ops.binstudio.mon_load_row()
+        return {'FINISHED'}
+
+
+class BINSTUDIO_OT_mon_load_row(Operator):
+    bl_idname = "binstudio.mon_load_row"
+    bl_label  = "Carica animazione del mostro"
+
+    def execute(self, context):
+        sc = context.scene
+        props = sc.bin_studio
+        arm = props.mon_arm
+        if arm is None:
+            self.report({'ERROR'}, "Scegli l'armatura del mostro.")
+            return {'CANCELLED'}
+        if arm == _get_active_armature():
+            self.report({'ERROR'}, "Player e mostro sono la stessa armatura.")
+            return {'CANCELLED'}
+        if not MON_ENTRIES or not props.mon_rows:
+            self.report({'ERROR'}, "Analizza prima il bin del mostro.")
+            return {'CANCELLED'}
+        idx = max(0, min(props.mon_index, len(MON_ENTRIES) - 1))
+        entry = MON_ENTRIES[idx]
+        sc.bin_studio_loading = True
+        try:
+            ok, max_frame = apply_mot_bytes(entry["bytes"], arm, entry.get("node_starts"))
+        finally:
+            sc.bin_studio_loading = False
+        if not ok:
+            self.report({'ERROR'}, "Caricamento fallito")
+            return {'CANCELLED'}
+        _apply_mon_transform(props, context)
+        _mon_apply_loaded_state(context)
+        sc.frame_current = sc.frame_start
+        self.report({'INFO'}, f"[mostro] {entry['label']}: {max_frame} frames")
+        return {'FINISHED'}
+
+
+class BINSTUDIO_OT_mon_step(Operator):
+    bl_idname = "binstudio.mon_step"
+    bl_label  = "Step mostro"
+    delta: IntProperty(default=1)
+
+    def execute(self, context):
+        props = context.scene.bin_studio
+        n = len(props.mon_rows)
+        if not n:
+            return {'CANCELLED'}
+        props.mon_index = (props.mon_index + self.delta) % n
+        return {'FINISHED'}
+
+
+class BINSTUDIO_OT_mon_reset(Operator):
+    bl_idname = "binstudio.mon_reset"
+    bl_label  = "Azzera posizione"
+    bl_description = "Riporta il mostro alla posizione e alla rotazione di partenza"
+
+    def execute(self, context):
+        props = context.scene.bin_studio
+        sc = context.scene
+        sc.bin_studio_loading = True      # un solo aggiornamento alla fine
+        try:
+            props.mon_x = props.mon_y = props.mon_z = 0.0
+            props.mon_rot = 0.0
+        finally:
+            sc.bin_studio_loading = False
+        _apply_mon_transform(props, context)
+        return {'FINISHED'}
+
+
+class BINSTUDIO_OT_mon_set_base(Operator):
+    bl_idname = "binstudio.mon_set_base"
+    bl_label  = "Fissa posizione attuale"
+    bl_description = ("Se hai spostato il mostro a mano nel viewport: prende la posizione attuale come punto di "
+                      "partenza e azzera gli slider")
+
+    def execute(self, context):
+        props = context.scene.bin_studio
+        obj = props.mon_arm
+        if obj is None:
+            return {'CANCELLED'}
+        if _SCENE_BASE_KEY in obj:
+            del obj[_SCENE_BASE_KEY]
+        _scene_base(obj)
+        context.scene.bin_studio_loading = True
+        try:
+            props.mon_x = props.mon_y = props.mon_z = 0.0
+            props.mon_rot = 0.0
+        finally:
+            context.scene.bin_studio_loading = False
+        return {'FINISHED'}
+
+
+class BINSTUDIO_OT_scene_play(Operator):
+    bl_idname = "binstudio.scene_play"
+    bl_label  = "Play sincronizzato"
+    bl_description = "Riporta la timeline all'inizio e fa partire insieme l'animazione del player e quella del mostro"
+
+    def execute(self, context):
+        sc = context.scene
+        if context.screen.is_animation_playing:
+            bpy.ops.screen.animation_cancel(restore_frame=False)
+            return {'FINISHED'}
+        _sync_range(context)
+        sc.frame_current = sc.frame_start
+        bpy.ops.screen.animation_play()
+        return {'FINISHED'}
+
+
 # ============================================================
 # PANNELLO UI
 # ============================================================
@@ -2889,14 +2833,6 @@ class BINSTUDIO_PT_edit(_BinStudioPanelBase, Panel):
         r.operator("binstudio.use_current_frame", text="", icon='TIME')
         lb.operator("binstudio.set_loop", text="Imposta loop", icon='CHECKMARK')
 
-        fb = edit.box()
-        fb.label(text="Viso", icon='USER')
-        fb.operator("binstudio.new_face", text="New face", icon='ADD')
-        fb.separator()
-        fb.prop(props, "face_src", text="")
-        fb.row(align=True).prop(props, "face_mode", expand=True)
-        fb.operator("binstudio.assign_face", text="Assegna face", icon='LINKED')
-
         box = edit.box()
         box.label(text="Elimina blocco", icon='TRASH')
         box.prop(props, "delete_slot", text="")
@@ -2982,6 +2918,53 @@ class BINSTUDIO_PT_multi(_BinStudioPanelBase, Panel):
 # REGISTRAZIONE
 # ============================================================
 
+class BINSTUDIO_PT_scene(_BinStudioPanelBase, Panel):
+    bl_label = "Scena player + mostro"
+    bl_idname = "BINSTUD_PT_scene"
+    bl_parent_id = "BINSTUD_PT_panel"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        props = context.scene.bin_studio
+        layout = self.layout
+
+        box = layout.box()
+        box.label(text="Player (bin principale)", icon='ARMATURE_DATA')
+        box.prop(props, "ply_arm", text="Armatura")
+        box.prop(props, "ply_loop", text="Loop")
+        if not props.rows:
+            box.label(text="Carica il bin del player in 'Bin principale'", icon='INFO')
+
+        box = layout.box()
+        box.label(text="Mostro", icon='GHOST_ENABLED')
+        box.prop(props, "mon_arm", text="Armatura")
+        box.prop(props, "mon_bin_path", text="")
+        box.operator("binstudio.mon_load_bin", text="Analizza bin del mostro", icon='FILE_REFRESH')
+        if props.mon_rows:
+            box.template_list("BINSTUDIO_UL_rows", "mon", props, "mon_rows", props, "mon_index", rows=6)
+            row = box.row(align=True)
+            row.operator("binstudio.mon_step", text="Prev", icon='TRIA_LEFT').delta = -1
+            row.operator("binstudio.mon_step", text="Next", icon='TRIA_RIGHT').delta = 1
+        box.prop(props, "mon_loop", text="Loop")
+        box.prop(props, "mon_offset")
+
+        col = box.column(align=True)
+        col.label(text="Posizione e rotazione del mostro:")
+        col.prop(props, "mon_x")
+        col.prop(props, "mon_y")
+        col.prop(props, "mon_z")
+        col.prop(props, "mon_rot")
+        row = box.row(align=True)
+        row.operator("binstudio.mon_reset", text="Azzera", icon='LOOP_BACK')
+        row.operator("binstudio.mon_set_base", text="Fissa attuale", icon='PINNED')
+
+        layout.operator("binstudio.scene_play",
+                        text="Stop" if context.screen.is_animation_playing else "Play sincronizzato",
+                        icon='PAUSE' if context.screen.is_animation_playing else 'PLAY')
+        layout.label(text="Il mostro si modifica in Blender; il salvataggio nel bin dei mostri non c'e' ancora",
+                     icon='INFO')
+
+
 classes = [
     BINRowItem,
     BINStudioMultiItem,
@@ -2991,8 +2974,6 @@ classes = [
     BINSTUDIO_OT_load_motion_row,
     BINSTUDIO_OT_step_row,
     BINSTUDIO_OT_save_anim,
-    BINSTUDIO_OT_new_face,
-    BINSTUDIO_OT_assign_face,
     BINSTUDIO_OT_use_current_frame,
     BINSTUDIO_OT_set_loop,
     BINSTUDIO_OT_replace_mot,
@@ -3006,6 +2987,12 @@ classes = [
     BINSTUDIO_OT_multi_replace,
     BINSTUDIO_OT_save_bin_file,
     BINSTUDIO_OT_extract_face,
+    BINSTUDIO_OT_mon_load_bin,
+    BINSTUDIO_OT_mon_load_row,
+    BINSTUDIO_OT_mon_step,
+    BINSTUDIO_OT_mon_reset,
+    BINSTUDIO_OT_mon_set_base,
+    BINSTUDIO_OT_scene_play,
     BINSTUDIO_PT_panel,
     BINSTUDIO_PT_main,
     BINSTUDIO_PT_details,
@@ -3013,6 +3000,7 @@ classes = [
     BINSTUDIO_PT_sec,
     BINSTUDIO_PT_sec_details,
     BINSTUDIO_PT_multi,
+    BINSTUDIO_PT_scene,
 ]
 
 

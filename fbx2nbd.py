@@ -49,7 +49,7 @@ import struct
 import sys
 import zlib
 
-__version__ = "1.0.3"
+__version__ = "1.0.4"
 
 # =============================================================================
 #  Utilita'
@@ -1920,7 +1920,7 @@ def build_hierarchy(scene, bones, opts):
         gid = m.user_int("GroupId")
         if gid is None:
             missing_gid.append(i)
-            gid = STD_GROUPS_36[i] if len(bones) == 36 else 0
+            gid = STD_GROUPS_36[i] if (len(bones) >= 36 and i < 36) else 0
         n.group_id = gid
         h.nodes.append(n)
     for n in h.nodes:
@@ -1928,12 +1928,13 @@ def build_hierarchy(scene, bones, opts):
             h.nodes[a].next = b
         del n._kids
     h.roots = [n.id for n in h.nodes if n.parent == -1] or [0]
-    if len(h.nodes) == 36 and all(n.type == T_NODE_JOINT for n in h.nodes):
+    if len(h.nodes) >= 36 and all(n.type == T_NODE_JOINT for n in h.nodes[:36]):
         # es. Blender esporta tutto come ossa: ripristino i tipi dello scheletro standard
+        # (v1.0.4: anche con ossa in piu' dopo Node35, es. le ossa di fisica Node36-39 di daz2ob)
         for n, t in zip(h.nodes, STD_TYPES_36):
             n.type = t
     if missing_gid:
-        if len(bones) == 36:
+        if len(bones) >= 36 and max(missing_gid) < 36:
             warn("GroupId mancante su %d ossa (es. Node%d): uso la tabella standard dei personaggi "
                  "(0 gambe, 1 busto, 2 faccia, 3/4 mani)" % (len(missing_gid), missing_gid[0]))
         else:

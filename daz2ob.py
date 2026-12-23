@@ -59,8 +59,45 @@ Cosa fa (tutto in Blender, in background)
      solo la sua gamba (senza, la stoffa interna prende peso anche dall'altra e si tende tra le gambe).
  14. per ogni outfit: "Forma corpo..." (pettorali, bacino, cosce, stinchi, labbro superiore e inferiore): scala,
      rotazione e posizione attorno all'osso DAZ prima della conversione, vestiti compresi; coppie a specchio.
+     Glutei (zona ricavata dalla forma, Genesis 8 non ha ossa dei glutei): scala e "Scala spessore" (solo dietro).
+     Bacino: "Davanti: avanti / indietro" e "Davanti: sporgenza" (basso ventre, inguine, attacco delle cosce).
+ 14b. per ogni outfit: "Calze..." dipinte sulla texture del corpo (niente mesh): colore, opacita', altezza del bordo
+     (caviglia ... vita), bordo sfumato o netto, fascia elastica, piedi si'/no. Le due gambe vengono uguali.
  15. Mani (scheda personaggio, tutti gli outfit): dita distese (0%) ... pugno serrato (100%), oppure come in DAZ.
  16. Capelli: texture standard (incorporata) al posto di quelle DAZ, ripetuta a specchio N volte; poi si colora.
+ 17. Corporatura (scheda Corpo, tutti gli outfit): spessore di spalle, busto, vita, fianchi, braccia, cosce (larghezza e
+     spessore separati), polpacci,
+     collo e grandezza della testa (70-130%), vestiti e capelli compresi. Le schede scorrono con la rotellina.
+ 18. Fisica (pulsante "Fisica..." di ogni outfit): seno e/o glutei che oscillano in gioco, ognuno con la sua forza
+     (poco / medio / forte, valori regolabili con "Regola i preset..."), slot in gioco (NPC giocabile N## oppure personaggio principale + costume). Ossa in piu' dopo Node35
+     (gruppo animazione 7: i .mot non le toccano): seno L/R sotto Node11 (peso DAZ di l/rPectoral), glutei L/R sotto
+     Node3 (zona dei glutei); per i costumi dei personaggi principali ossa "cuscinetto" senza pesi, cosi' ogni costume
+     ha un numero di ossa suo (il motore riconosce il rig da personaggio + numero di ossa).
+     Dopo la conversione daz2ob aggiorna il registro (fisica_registro.json accanto a daz2ob.py) e riscrive il pnach
+     <CRC>.pnach nella cartella cheats di PCSX2 (solo tra le righe "daz2ob fisica: inizio / fine"): un gruppo con il
+     pool delle ossa, il motore Cloth v3.2 (dal pnach 70C1FE97), il bone-matrix guard, MAIN KEYS, PAUSE e il rig di
+     ogni modello registrato. Serve la RAM da 128 MB di PCSX2; il gruppo va acceso prima di avviare il gioco.
+     Nello stesso pnach, di default, il gruppo "Modelli pesanti" (asset heap 64 MB, limiti di disegno, buffer di
+     disegno 2 x 4 MB, pool delle ossa e bone-matrix guard, dal pnach 70C1FE97) per tutti i modelli, con o senza
+     fisica: si toglie dalla finestra Fisica (allora pool e guard vanno nel gruppo della fisica).
+     Cambiare solo la forza di un outfit gia' nel registro non richiede la riconversione: daz2ob aggiorna il
+     registro e basta "Riscrivi pnach" (le ossa non dipendono dalla forza). Cambiare seno / glutei si', perche'
+     cambia il numero di ossa.
+     In pausa la fisica si ferma anche con la pausa del gioco (Select / fermo immagine L3, byte 0x491364), non solo
+     con il byte 0x3137B2 del pnach 70C1FE97: prima seno e glutei scendevano durante la pausa.
+     3.13.3: con la pausa del gioco salta anche la scrittura delle ossa (il gioco non ricalcola la posa e la
+     scrittura ripetuta trascinava giu' seno e glutei, anche nel fermo immagine L3).
+     3.14.0: neanche cosi' bastava (le ossa extra le sposta il gioco stesso in pausa). Fuori dalla pausa, dopo la
+     scrittura delle ossa, il motore salva una copia di ogni osso extra (Node36 e oltre) in 0x7600000 (segno del
+     personaggio in 0x77A0000); in pausa la rimette a ogni frame prima del disegno: la posa resta quella
+     dell'ultimo frame giocato.
+     3.15.0: "Regola i preset..." con 3 slider per preset (Ampiezza, Rimbalzo, Peso) e anteprima animata. Rimbalzo
+     riassume segue il corpo / conserva la spinta / ritorno lungo una curva che passa per i preset iniziali.
+     3.15.1: contatori di prova per la pausa; 3.15.2: spostati sotto i 32 MB perche' il debugger di PCSX2 non mostra
+     la memoria oltre: 0x342F40 = frame giocati con la fisica, 0x342F44 = frame in pausa in cui il motore rimette la
+     copia delle ossa.
+     L'NBD esce con lo scheletro giusto anche con piu' di 36 ossa (Node0-2 e Node22 nodi semplici, ossa nuove in
+     coda ai figli del padre).
 """
 import json
 import math
@@ -73,7 +110,7 @@ import sys
 import time
 import zlib
 
-__version__ = "3.7.0"
+__version__ = "3.15.2"
 TAG = "DAZ2OB "
 
 # ------------------------------------------------------------------------------------------------
@@ -690,13 +727,16 @@ def apply_face_expression(np, o, fx):
 
 
 # Forma del corpo per outfit: ossa DAZ (senza l/r) di ogni gruppo; coppia = sinistra e destra a specchio
-SHAPE_GROUPS = [("pect", "Pettorali", ("Pectoral",), True, ("s", "r", "p")),
-                ("pelvis", "Bacino", ("pelvis",), False, ("s",)),
+SHAPE_GROUPS = [("pect", "Pettorali", ("Pectoral",), True, ("s", "xy", "r", "p")),
+                ("pelvis", "Bacino", ("pelvis",), False, ("s", "front")),
+                ("glute", "Glutei", (), True, ("s", "z", "r", "p")),
                 ("thigh", "Cosce", ("ThighBend", "ThighTwist"), True, ("s", "r", "p")),
                 ("shin", "Stinchi", ("Shin",), True, ("s", "r", "p")),
                 ("lipu", "Labbro superiore", ("LipUpperMiddle", "*LipUpperInner", "*LipUpperOuter"), False, ("s", "r", "p")),
                 ("lipl", "Labbro inferiore", ("LipLowerMiddle", "*LipLowerInner", "*LipLowerOuter"), False, ("s", "r", "p"))]
-SHAPE_KEYS = ("s", "rx", "ry", "rz", "px", "py", "pz")
+SHAPE_KEYS = ("s", "sxy", "sz", "rx", "ry", "rz", "px", "py", "pz", "fdz", "fsc")
+SHAPE_PCT = ("s", "sxy", "sz", "fsc")     # in %, 100 = come il modello (sxy: larghezza e altezza; sz: solo spessore;
+#                                           fsc: sporgenza della parte davanti del bacino; fdz: suo spostamento in cm)
 SHAPE_PIVOTS = {}        # attributo -> perno (osso DAZ dopo l'adattamento, cm OB)
 
 
@@ -740,15 +780,72 @@ def shape_fields(np, objs, arm):
             if at in me.attributes:
                 me.attributes.remove(me.attributes[at])
             me.attributes.new(at, 'FLOAT', 'POINT').data.foreach_set("value", np.clip(a, 0, 1))
+    shape_zone_fields(np, objs, arm, heads)
     return heads
+
+
+def shape_zone_fields(np, objs, arm, heads):
+    """Zone senza un osso proprio (Genesis 8): glutei (dietro, tra vita e piega del gluteo) e parte davanti del
+    bacino (basso ventre, inguine, attacco delle cosce davanti). Pesi sfumati: ossa bacino/cosce x posizione."""
+    pb = arm.pose.bones
+    mw = arm.matrix_world
+    need = ("pelvis", "lThighBend", "rThighBend", "lShin")
+    if any(n not in pb for n in need):
+        return
+    J = {n: np.array((mw @ pb[n].head)[:], float) for n in need}
+    u = float(np.linalg.norm(J["lShin"] - J["lThighBend"])) / 41.0      # 1 cm Outbreak, nelle unita' del modello
+    zh = (J["lThighBend"][2] + J["rThighBend"][2]) / 2.0                 # altezza delle anche (Blender: z su)
+    yc = J["pelvis"][1]                                                  # centro del bacino (Blender: davanti = -y)
+
+    def ss(x, a, b):
+        t = np.clip((x - a) / (b - a), 0.0, 1.0)
+        return t * t * (3 - 2 * t)
+
+    def band(z, lo, hi, e):
+        return ss(z, lo - e, lo + e) * (1.0 - ss(z, hi - e, hi + e))
+    cent = {}
+    for oi, o in enumerate(objs):
+        me = o.data
+        nv = len(me.vertices)
+        if not nv:
+            continue
+        co = np.zeros(nv * 3)
+        me.vertices.foreach_get("co", co)
+        M = np.array(o.matrix_world)
+        P = co.reshape(-1, 3) @ M[:3, :3].T + M[:3, 3]
+        gi = {g.index: g.name for g in o.vertex_groups}
+        wb = {n: np.zeros(nv) for n in ("pelvis", "lThighBend", "rThighBend", "abdomenLower")}
+        for v in me.vertices:
+            for g in v.groups:
+                n = gi.get(g.group)
+                if n in wb:
+                    wb[n][v.index] += g.weight
+        x, y, z = P[:, 0], P[:, 1], P[:, 2]
+        base_g = np.clip(wb["pelvis"] + wb["lThighBend"] + wb["rThighBend"], 0.0, 1.0)
+        glute = base_g * ss(y, yc + 0.5 * u, yc + 5.0 * u) * band(z, zh - 13.0 * u, zh + 9.0 * u, 3.0 * u)
+        gl, gr = glute * ss(x, -1.0 * u, 1.0 * u), glute * ss(-x, -1.0 * u, 1.0 * u)
+        base_f = np.clip(base_g + wb["abdomenLower"], 0.0, 1.0)
+        front = base_f * ss(-y, -yc + 0.5 * u, -yc + 5.0 * u) * band(z, zh - 12.0 * u, zh + 4.0 * u, 5.0 * u)
+        for at, a in (("sh_glute_l", gl), ("sh_glute_r", gr), ("sh_pfront", front)):
+            if at in me.attributes:
+                me.attributes.remove(me.attributes[at])
+            me.attributes.new(at, 'FLOAT', 'POINT').data.foreach_set("value", np.clip(a, 0, 1).astype(np.float32))
+        if oi == 0:                                       # il corpo: centro dei glutei (perno di scala e rotazione)
+            for at, a in (("sh_glute_l", gl), ("sh_glute_r", gr)):
+                if a.sum() > 1e-6:
+                    cent[at] = (P * a[:, None]).sum(0) / a.sum()
+    for at, c in cent.items():
+        heads[at] = (c, "pelvis")
+    heads["sh_pfront"] = (J["pelvis"], "pelvis")         # piano del centro del bacino: la sporgenza parte da li'
 
 
 def shape_active(shape):
     out = {}
     for k, _lab, _b, _pair, _what in SHAPE_GROUPS:
         v = (shape or {}).get(k) or {}
-        v = {kk: float(v.get(kk, 100.0 if kk == "s" else 0.0)) for kk in SHAPE_KEYS}
-        if abs(v["s"] - 100.0) > 0.05 or any(abs(v[kk]) > 1e-3 for kk in SHAPE_KEYS[1:]):
+        v = {kk: float(v.get(kk, 100.0 if kk in SHAPE_PCT else 0.0)) for kk in SHAPE_KEYS}
+        if any(abs(v[kk] - 100.0) > 0.05 for kk in SHAPE_PCT) or \
+                any(abs(v[kk]) > 1e-3 for kk in SHAPE_KEYS if kk not in SHAPE_PCT):
             out[k] = v
     return out
 
@@ -784,13 +881,117 @@ def apply_body_shape(np, o, shape):
                                'XYZ').to_matrix())
             t = np.array([v["px"] * mir, v["py"], v["pz"]])
             p = co[sel] - piv
-            q = (p * (v["s"] / 100.0)) @ R.T + piv + t
+            sv = (v["s"] / 100.0) * np.array([v["sxy"] / 100.0, v["sxy"] / 100.0, v["sz"] / 100.0])
+            q = (p * sv) @ R.T + piv + t
             co[sel] += (q - co[sel]) * w[sel, None]
             done = True
+        if k == "pelvis" and (abs(v["fdz"]) > 1e-3 or abs(v["fsc"] - 100.0) > 0.05):
+            a_ = me.attributes.get("sh_pfront")
+            if a_ is not None and "sh_pfront" in SHAPE_PIVOTS:
+                w = np.zeros(len(me.vertices), np.float32)
+                a_.data.foreach_get("value", w)
+                z0 = SHAPE_PIVOTS["sh_pfront"][2]
+                dz = v["fdz"] + np.maximum(co[:, 2] - z0, 0.0) * (v["fsc"] / 100.0 - 1.0)
+                co[:, 2] += dz * w                         # parte davanti del bacino: avanti e sporgenza
+                done = True
     if done:
         me.vertices.foreach_set("co", co.ravel())
         me.update()
     return done
+
+
+# Corporatura (tutti gli outfit): spessore per zona attorno alle ossa Outbreak, pesato con i pesi Node del vertice
+BUILD_KEYS = [("gen", "Generale"), ("shoulders", "Spalle (larghezza)"), ("torso", "Busto"), ("waist", "Vita"),
+              ("hips", "Fianchi e glutei"), ("arms", "Braccia"), ("thighs_w", "Cosce larghezza"),
+              ("thighs_d", "Cosce spessore"), ("calves", "Polpacci"),
+              ("neck", "Collo"), ("head", "Testa (grandezza)")]
+
+
+def build_values(build):
+    """Valori salvati -> {chiave: %}; "thighs" (v3.8.0, un solo cursore) vale per larghezza e spessore."""
+    b = dict(build or {})
+    if "thighs" in b:
+        b.setdefault("thighs_w", b["thighs"])
+        b.setdefault("thighs_d", b["thighs"])
+    return {k: float(b.get(k, 100.0)) for k, _t in BUILD_KEYS}
+
+
+def build_active(build):
+    return {k: v / 100.0 for k, v in build_values(build).items() if abs(v - 100.0) > 0.05}
+
+
+def apply_body_build(np, o, build):
+    """Corporatura: ogni zona si allarga o si stringe attorno al suo osso Outbreak (le ossa non si muovono, quindi
+    cambia lo spessore, non la lunghezza). Le zone sfumano tra loro con i pesi del vertice. Mani e piedi no."""
+    act = build_active(build)
+    me = o.data
+    if not act or not len(me.vertices):
+        return False
+    idx = {g.index: int(g.name[4:]) for g in o.vertex_groups if g.name.startswith("Node") and g.name[4:].isdigit()}
+    if not idx:
+        return False
+    nv = len(me.vertices)
+    W = np.zeros((nv, 36))
+    for v in me.vertices:
+        for g in v.groups:
+            k = idx.get(g.group)
+            if k is not None and k < 36:
+                W[v.index, k] += g.weight
+    co = np.zeros(nv * 3)
+    me.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+    S = {i: np.array(SKEL["Node%d" % i], float) for i in range(1, 36)}
+    gen = act.get("gen", 1.0)
+    disp = np.zeros_like(co)
+
+    def f_(key):
+        return act.get(key, 1.0) * gen
+
+    def radial(w, f, a, b, fz=None):              # spessore attorno alla linea a -> b (fz: davanti/dietro a parte)
+        fz = f if fz is None else fz
+        if (abs(f - 1.0) < 1e-4 and abs(fz - 1.0) < 1e-4) or not w.any():
+            return
+        L = float(np.linalg.norm(b - a))
+        d = (b - a) / L
+        v = co - a
+        along = v @ d
+        perp = v - along[:, None] * d
+        # solo lungo il pezzo: niente sopra il suo giunto (bacino, spalla, ginocchio), pieno da 1/4, niente oltre
+        t = along / L
+        x = np.clip(t / 0.25, 0.0, 1.0)
+        fade = x * x * (3 - 2 * x) * np.clip((1.15 - t) / 0.15, 0.0, 1.0)
+        k = np.array([f - 1.0, (f + fz) / 2.0 - 1.0, fz - 1.0])
+        disp[:] += (w * fade)[:, None] * (perp * k)
+
+    def horiz(w, f, z0, scale_x=True, scale_z=True):  # busto: larghezza (x) e profondita' (z) attorno alla colonna
+        if abs(f - 1.0) < 1e-4 or not w.any():
+            return
+        t = np.zeros_like(co)
+        if scale_x:
+            t[:, 0] = co[:, 0] * (f - 1.0)
+        if scale_z:
+            t[:, 2] = (co[:, 2] - z0) * (f - 1.0)
+        disp[:] += w[:, None] * t
+    horiz(W[:, 12] + W[:, 16], f_("shoulders"), 0.0, True, False)
+    horiz(W[:, 11], f_("torso"), S[11][2])
+    horiz(W[:, 10], f_("waist"), S[10][2])
+    horiz(W[:, 3] + W[:, 2] + W[:, 1], f_("hips"), S[3][2])
+    radial(W[:, 13] + W[:, 14], f_("arms"), S[13], S[15])
+    radial(W[:, 17] + W[:, 18], f_("arms"), S[17], S[19])
+    radial(W[:, 4], f_("thighs_w"), S[4], S[5], f_("thighs_d"))
+    radial(W[:, 7], f_("thighs_w"), S[7], S[8], f_("thighs_d"))
+    radial(W[:, 5], f_("calves"), S[5], S[6])
+    radial(W[:, 8], f_("calves"), S[8], S[9])
+    radial(W[:, 20], f_("neck"), S[20], S[21])
+    fh = act.get("head", 1.0)
+    if abs(fh - 1.0) > 1e-4:
+        wh = W[:, 21:28].sum(1)
+        disp += wh[:, None] * ((co - S[21]) * (fh - 1.0))
+    if not np.abs(disp).max() > 1e-6:
+        return False
+    me.vertices.foreach_set("co", (co + disp).ravel())
+    me.update()
+    return True
 
 
 def apply_armature(bpy, objs):
@@ -2003,6 +2204,152 @@ def attach(o, arm):
             o.vertex_groups.new(name=n)
 
 
+
+# ------------------------------------------------------------------------------------------------
+# Fisica (motore "Cloth v3.2" del pnach 70C1FE97): ossa in piu' dopo Node35, gruppo animazione 7
+# ------------------------------------------------------------------------------------------------
+PHYS_PARTS = {"seno": [("Node11", "sh_pect_l", "seno L"), ("Node11", "sh_pect_r", "seno R")],
+              "glutei": [("Node3", "sh_glute_l", "gluteo L"), ("Node3", "sh_glute_r", "gluteo R")]}
+PHYS_GROUP = 7          # gruppo animazione non usato dai .mot: le ossa le muove solo la fisica
+PHYS_INFO = {}          # descrizione delle ossa aggiunte (per il rig nel pnach)
+
+
+def phys_cfg(of):
+    """Opzioni di fisica dell'outfit, None se spenta."""
+    p = (of or {}).get("phys") or {}
+    parts = [k for k in ("seno", "glutei") if p.get(k)]
+    if not parts:
+        return None
+    return {"parts": parts, "forze": phys_forze(p, parts), "slot": str(p.get("slot") or ""),
+            "pads": max(0, int(p.get("pads", 0) or 0))}
+
+
+def phys_forze(p, parts=("seno", "glutei")):
+    """Forza di ogni parte: 'forza_seno' / 'forza_glutei', oppure la 'forza' unica delle versioni 3.10."""
+    out = {}
+    for k in parts:
+        f = (p or {}).get("forza_" + k) or ((p or {}).get("forze") or {}).get(k) or (p or {}).get("forza") or "medio"
+        out[k] = f if f in ("poco", "medio", "forte") else "medio"
+    return out
+
+
+def phys_forze_txt(e):
+    """'seno forte + glutei poco' per il registro e il pnach."""
+    fz = phys_forze(e, e.get("parts", []))
+    return " + ".join("%s %s" % (k, fz[k]) for k in e.get("parts", []))
+
+
+def clear_extra_bones(bpy, arm):
+    """Toglie dall'armatura le ossa dopo Node35 (aggiunte da un outfit precedente)."""
+    extra = [b.name for b in arm.data.bones if b.name.startswith("Node") and b.name[4:].isdigit() and int(b.name[4:]) > 35]
+    if extra:
+        with EditMode(bpy, arm):
+            for n in extra:
+                eb = arm.data.edit_bones.get(n)
+                if eb is not None:
+                    arm.data.edit_bones.remove(eb)
+
+
+def add_phys_bones(bpy, np, arm, objs, parts, pads=0):
+    """Aggiunge le ossa di fisica (Node36, 37, ... nell'ordine seno L/R, glutei L/R) e sposta su di loro parte del peso
+    di Node11 (seno: quota = peso DAZ di l/rPectoral) e di Node3 (glutei: quota = zona dei glutei). Poi 'pads' ossa
+    cuscinetto senza pesi (sotto Node3). Massimo 4 ossa per vertice."""
+    PHYS_INFO.clear()
+    col = {n: i for i, n in enumerate(BONE_ORDER)}
+    plan = []
+    for part in parts:
+        for par, at, lab in PHYS_PARTS[part]:
+            plan.append({"name": "Node%d" % (36 + len(plan)), "parent": par, "attr": at, "part": part, "label": lab})
+    data = []
+    for o in objs:
+        me = o.data
+        nv = len(me.vertices)
+        if not nv:
+            continue
+        P = np.zeros(nv * 3)
+        me.vertices.foreach_get("co", P)
+        P = P.reshape(-1, 3)
+        W = get_node_weights(np, o)
+        F = {}
+        for b in plan:
+            a_ = np.zeros(nv, np.float32)
+            if b["attr"] in me.attributes and me.attributes[b["attr"]].domain == 'POINT':
+                me.attributes[b["attr"]].data.foreach_get("value", a_)
+            F[b["name"]] = np.clip(a_, 0.0, 1.0)
+        data.append((o, P, W, F))
+    for b in plan:                                       # perno e punta di ogni osso dal corpo e dai vestiti sopra
+        par = b["parent"]
+        ps, ws = [], []
+        for o, P, W, F in data:
+            w = F[b["name"]] * W[:, col[par]]
+            m = w > 0.05
+            if m.any():
+                ps.append(P[m]); ws.append(w[m])
+        front = 1.0 if par == "Node11" else -1.0         # seno avanti (+z), glutei dietro (-z)
+        if ps:
+            P_, w_ = np.concatenate(ps), np.concatenate(ws)
+            c = (P_ * w_[:, None]).sum(0) / w_.sum()
+            strong = w_ >= np.percentile(w_, 70)
+            apex = P_[strong][np.argmax(front * P_[strong][:, 2])]
+        else:
+            warn("fisica: nessun vertice per %s (%s): osso senza pesi" % (b["label"], b["attr"]))
+            sx = 1.0 if b["label"].endswith("L") else -1.0
+            c = np.array(SKEL[par], float) + (np.array([8.0 * sx, 5.0, 0.0]) if par == "Node11" else
+                                              np.array([5.4 * sx, -16.5, 0.0]))
+            apex = c + np.array([0.0, 0.0, 9.0 * front])
+        tip = np.array([c[0], c[1], apex[2]])
+        if par == "Node11":                              # leva di ~9 cm come i rig del pnach (P06 HD: 9.7)
+            head = np.array([c[0], c[1] - 1.5, apex[2] - 9.0])
+        else:
+            head = np.array([c[0], c[1], (SKEL[par][2] + apex[2]) / 2.0])
+        b["head"], b["tip"] = head.tolist(), tip.tolist()
+    pad_names = ["Node%d" % (36 + len(plan) + k) for k in range(pads)]
+    with EditMode(bpy, arm):
+        ebs = arm.data.edit_bones
+        for b in plan + [{"name": n, "parent": "Node3", "head": list(SKEL["Node3"])} for n in pad_names]:
+            eb = ebs.new(b["name"])
+            h = b["head"]
+            eb.head = h
+            eb.tail = (h[0], h[1] + 1.5, h[2])
+            eb.roll = 0.0
+            eb.use_connect = False
+            eb.parent = ebs[b["parent"]]
+    for n in [b["name"] for b in plan] + pad_names:
+        pb = arm.pose.bones[n]
+        pb.rotation_mode = 'XYZ'
+        pb["GroupId"] = PHYS_GROUP
+    names = BONE_ORDER + [b["name"] for b in plan]
+    moved = {b["name"]: 0 for b in plan}
+    for o, P, W, F in data:
+        X = np.zeros((len(W), len(names)), np.float32)
+        X[:, :len(BONE_ORDER)] = W
+        for k, b in enumerate(plan):
+            share = F[b["name"]] * X[:, col[b["parent"]]]
+            X[:, col[b["parent"]]] -= share
+            X[:, len(BONE_ORDER) + k] += share
+            moved[b["name"]] += int((share > 0.01).sum())
+        nz = X.sum(1) > 0
+        X[nz] = limit4(np, X[nz])
+        for n in names[len(BONE_ORDER):] + pad_names:
+            if n not in o.vertex_groups:
+                o.vertex_groups.new(name=n)
+        Xr = np.round(X, 4)
+        for k, n in enumerate(names):
+            vg = o.vertex_groups[n]
+            vg.remove(list(range(len(W))))
+            idx = np.nonzero(Xr[:, k] > 0)[0]
+            if not len(idx):
+                continue
+            vals = Xr[idx, k]
+            for w in np.unique(vals):
+                vg.add(idx[vals == w].tolist(), float(w), 'REPLACE')
+    PHYS_INFO.update({"bones": [{k: b[k] for k in ("name", "parent", "part", "label", "head", "tip")} for b in plan],
+                      "pads": pads, "count": 36 + len(plan) + pads})
+    log("fisica: " + ", ".join("%s %s (%d vertici)" % (b["name"], b["label"], moved[b["name"]]) for b in plan) +
+        ("; %d ossa cuscinetto" % pads if pads else "") + "; scheletro di %d ossa" % PHYS_INFO["count"])
+    return True
+
+
 def export_fbx(bpy, arm, objs, out, ambient):
     bpy.ops.object.select_all(action='DESELECT')
     for o in [arm] + list(objs):
@@ -3145,6 +3492,120 @@ def apply_looks(np, rgb, masks, looks, lid=None):
     return out
 
 
+# Calze dipinte sulla texture del corpo (per outfit): altezza del bordo 0..100 sulla gamba
+STOCK_DEFAULT = {"on": False, "color": "#141414", "op": 45.0, "h": 100.0, "hard": False, "fade": 4.0,
+                 "band": False, "feet": True}
+STOCK_MARKS = ((0.0, "Node6", 0.0), (40.0, "Node5", 0.0), (85.0, "Node4", -4.0), (100.0, "Node10", 0.0))
+STOCK_PRESETS = (("Gambaletto", 33.0, False), ("Autoreggente", 65.0, True), ("Collant", 100.0, False))
+
+
+def stock_values(st):
+    v = dict(STOCK_DEFAULT)
+    v.update({k: x for k, x in (st or {}).items() if k in STOCK_DEFAULT})
+    return v
+
+
+def stock_height(h):
+    """0 = caviglia, 40 = ginocchio, 85 = inguine, 100 = vita -> altezza Outbreak (cm, Y su)."""
+    pts = [(t, SKEL[n][1] + d) for t, n, d in STOCK_MARKS]
+    h = max(0.0, min(100.0, float(h)))
+    for (t0, y0), (t1, y1) in zip(pts, pts[1:]):
+        if h <= t1:
+            return y0 + (y1 - y0) * (h - t0) / (t1 - t0)
+    return pts[-1][1]
+
+
+def stock_place(h):
+    for lim, txt in ((8, "caviglia"), (30, "polpaccio"), (37, "sotto il ginocchio"), (44, "ginocchio"),
+                     (58, "sopra il ginocchio"), (75, "meta' coscia"), (88, "inguine"), (96, "fianchi")):
+        if h < lim:
+            return txt
+    return "vita"
+
+
+def stocking_mask(np, masks, st):
+    """Maschera delle calze nell'atlas del corpo (riga 0 = alto), 0..1. L'altezza si legge pixel per pixel
+    (UV interpolate), cosi' il bordo netto resta netto anche sui triangoli grandi."""
+    v = stock_values(st)
+    size, V, F, UVc, FZ, _eyes = masks["_mk"]
+    zones = ("Legs", "Torso") + (("Toenails",) if v["feet"] else ())
+    sel = np.isin(np.asarray(FZ), zones)
+    if not sel.any():
+        return None, None
+    Y = np.asarray(V, float)[np.asarray(F)[sel], 1]                      # altezza agli angoli (n,3)
+    H, cov = raster_value(np, size, UVc[sel], Y)                          # altezza di ogni pixel
+    top = stock_height(v["h"])
+    e = 0.4 if v["hard"] else max(0.5, float(v["fade"]))
+
+    def ss(x, a, b):
+        t = np.clip((x - a) / (b - a), 0.0, 1.0)
+        return t * t * (3 - 2 * t)
+    m = 1.0 - ss(H, top - e / 2.0, top + e / 2.0)
+    if not v["feet"]:
+        ya = SKEL["Node6"][1]
+        m = m * ss(H, ya - 4.0, ya - 1.0)
+    band = None
+    if v["band"]:
+        band = (1.0 - ss(H, top - e / 2.0, top + e / 2.0)) * ss(H, top - 3.0 - 0.4, top - 3.0 + 0.4)
+        band = (band * (cov > 0.5)).astype(np.float32)
+    return grow_mask(np, m * cov, cov), (grow_mask(np, band, cov) if band is not None else None)
+
+
+def raster_value(np, size, UVc, Wc):
+    """Come raster_mask ma senza 'max': ogni pixel prende il valore interpolato del triangolo che lo contiene
+    (valori qualsiasi, anche negativi). Restituisce (valori, coperto 0/1), riga 0 = alto."""
+    M = np.zeros((size, size), np.float32)
+    C = np.zeros((size, size), np.float32)
+    for (a, b, c), (wa, wb, wc) in zip(UVc * size, Wc):
+        X = np.array([a[0], b[0], c[0]])
+        Y = np.array([size - a[1], size - b[1], size - c[1]])
+        x0, x1 = max(0, int(X.min()) - 1), min(size - 1, int(X.max()) + 1)
+        y0, y1 = max(0, int(Y.min()) - 1), min(size - 1, int(Y.max()) + 1)
+        if x1 < x0 or y1 < y0:
+            continue
+        den = (Y[1] - Y[2]) * (X[0] - X[2]) + (X[2] - X[1]) * (Y[0] - Y[2])
+        if abs(den) < 1e-9:
+            continue
+        gx, gy = np.meshgrid(np.arange(x0, x1 + 1) + 0.5, np.arange(y0, y1 + 1) + 0.5)
+        w0 = ((Y[1] - Y[2]) * (gx - X[2]) + (X[2] - X[1]) * (gy - Y[2])) / den
+        w1 = ((Y[2] - Y[0]) * (gx - X[2]) + (X[0] - X[2]) * (gy - Y[2])) / den
+        w2 = 1 - w0 - w1
+        ok = (w0 >= -1e-3) & (w1 >= -1e-3) & (w2 >= -1e-3)
+        M[y0:y1 + 1, x0:x1 + 1][ok] = (w0 * wa + w1 * wb + w2 * wc)[ok]
+        C[y0:y1 + 1, x0:x1 + 1][ok] = 1.0
+    return M, C
+
+
+def grow_mask(np, m, cov, px=3):
+    """Allarga la maschera di qualche pixel fuori dai pezzi (bordi delle isole UV: niente righe di pelle)."""
+    m = m.astype(np.float32)
+    for _ in range(px):
+        g = m.copy()
+        for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            g = np.maximum(g, np.roll(np.roll(m, dy, 0), dx, 1))
+        m = np.where(cov > 0.5, m, g)
+    return m
+
+
+def apply_stockings(np, rgb, mask, band, st):
+    """Pelle sotto le calze: verso il colore delle calze tenendo le ombre della pelle (velate o coprenti)."""
+    v = stock_values(st)
+    c = str(v["color"]).lstrip("#")
+    col = np.array([int(c[i:i + 2], 16) for i in (0, 2, 4)], np.float32)
+    X = rgb[..., :3].astype(np.float32)
+    lum = X.mean(2)
+    sel = mask > 0.5
+    med = float(np.median(lum[sel])) if sel.any() else 128.0
+    f = np.clip(lum / max(med, 1.0), 0.45, 1.6)[..., None]
+    tint = np.maximum(col, 14.0) * f                                       # anche il nero tiene un filo di forma
+    a = np.clip(float(v["op"]) / 100.0, 0.0, 1.0) * mask
+    if band is not None:
+        a = np.maximum(a, np.clip(float(v["op"]) / 100.0 + 0.4, 0.0, 1.0) * band)
+    out = rgb.copy()
+    out[..., :3] = np.clip(X * (1.0 - a[..., None]) + tint * a[..., None], 0, 255).astype(rgb.dtype)
+    return out
+
+
 def lid_weights(np, objs):
     """Peso delle palpebre superiori (Node24 + Node26) per ogni vertice degli oggetti, in ordine."""
     out = []
@@ -3899,7 +4360,26 @@ def load_hair(np, path):
     for k in ("SV", "SN", "SJ"):
         if k in d.files:
             h[k] = d[k]
+    off = hair_head_offset(np, h)
+    if off is not None:
+        h["V"] = np.asarray(h["V"], float) + off
+        warn("capelli %s: nella libreria erano staccati dalla loro testa di %.0f cm: rimessi sulla testa"
+             % (os.path.splitext(os.path.basename(path))[0], float(np.linalg.norm(off))))
     return h
+
+
+def hair_head_offset(np, h):
+    """Capelli salvati lontano dalla testa con cui sono stati salvati (es. capelli low poly con una
+    trasformazione di troppo): spostamento che li rimette sopra quella testa, o None se sono gia' a posto."""
+    if "SV" not in h or len(h["SV"]) < 50:
+        return None
+    V, S = np.asarray(h["V"], float), np.asarray(h["SV"], float)
+    vmin, vmax, smin, smax = V.min(0), V.max(0), S.min(0), S.max(0)
+    sep = np.maximum(0.0, np.maximum(vmin - smax, smin - vmax))      # distanza tra i due riquadri, per asse
+    if float(np.linalg.norm(sep)) < 5.0:
+        return None
+    sc, vc = (smin + smax) / 2.0, (vmin + vmax) / 2.0
+    return np.array([sc[0] - vc[0], smax[1] + 1.5 - vmax[1], sc[2] - vc[2]])
 
 
 def reduce_hair(bpy, np, h, target):
@@ -3998,7 +4478,33 @@ def prepare_hair_textures(np, h, tint="", tex_override=None):
     return h
 
 
-def fit_hair(np, h, T, gap=0.4):
+HAIR_FIT = [("auto", "Automatico"), ("scale", "Solo scala e posizione"), ("none", "Come nella libreria")]
+
+
+def hair_fit_mode(cfg):
+    """Modo di adattamento dei capelli (lavori vecchi: autofit si'/no)."""
+    m = cfg.get("fit")
+    if m in dict(HAIR_FIT):
+        return m
+    return "auto" if cfg.get("autofit", True) else "none"
+
+
+def hair_gap_above(np, V, T):
+    """Di quanti cm la parte interna dei capelli sta sopra la cima della testa (sopra il centro della testa)."""
+    TV, DOM = T["V"], T["DOM"]
+    hid = [BONE_ORDER.index(n) for n in HEAD_NODES]
+    hv = TV[np.isin(DOM, hid)]
+    if not len(hv):
+        return 0.0
+    top = hv[np.argmax(hv[:, 1])]
+    V = np.asarray(V, float)
+    near = (np.abs(V[:, 0] - top[0]) < 3.0) & (np.abs(V[:, 2] - top[2]) < 3.0)
+    if not near.any():
+        return 0.0
+    return float(V[near, 1].min() - top[1])
+
+
+def fit_hair(np, h, T, gap=0.4, mode="auto"):
     """Adatta i capelli h (V in cm OB) alla testa T (body_arrays). Ritorna V nuovo e una descrizione.
     1) scala e posizione: con la testa di origine la allineo alla nuova; senza, allineo l'interno dei
        capelli a nuca e lati della testa nuova (ICP con scala per asse);
@@ -4076,6 +4582,9 @@ def fit_hair(np, h, T, gap=0.4):
             s, t = solve(HV[idx], tgt[ok])
         how = "dalla forma dei capelli (nessuna testa di origine)"
     H = HV * s + t
+    if mode == "scale":                                 # solo scala e posizione: niente deformazione ne' spinta
+        return H, "solo scala e posizione %s: scala %.2f (%.2f %.2f %.2f), altezza %.0f..%.0f cm" % (
+            how, float(np.mean(s)), s[0], s[1], s[2], H[:, 1].min(), H[:, 1].max())
     keepf = TF
     bvh = BVHTree.FromPolygons([tuple(v) for v in TV], [tuple(f) for f in keepf])
     delta = np.zeros_like(H)
@@ -4226,8 +4735,8 @@ def build_hair(bpy, np, cfg, T, cache=None):
     h = load_hair(np, path)
     h["TEX"] = hair_textures(np, cfg, h["TEX"], h["FT"], h["UV"])
     hmed = hair_median(np, h["TEX"], hair_used_masks(np, h["TEX"], h["UV"], h["FT"]))
-    auto = bool(cfg.get("autofit", True))
-    key = "%s_%d" % (safe_name(os.path.splitext(os.path.basename(path))[0]), int(auto))
+    mode = hair_fit_mode(cfg)
+    key = "%s_%s" % (safe_name(os.path.splitext(os.path.basename(path))[0]), mode)
     V = None
     if isinstance(cache, dict):
         V = cache.get(key)
@@ -4236,12 +4745,17 @@ def build_hair(bpy, np, cfg, T, cache=None):
         if len(V) != len(h["V"]):
             V = None
     if V is None:
-        if auto:
-            V, info = fit_hair(np, h, T)
+        if mode != "none":
+            V, info = fit_hair(np, h, T, mode=mode)
             log("capelli %s: %s" % (os.path.splitext(os.path.basename(path))[0], info))
         else:
             V = np.asarray(h["V"], float)
-            log("capelli %s: usati cosi' come sono (non adattati)" % os.path.basename(path))
+            log("capelli %s: come nella libreria (non adattati)" % os.path.basename(path))
+        up = hair_gap_above(np, V, T)
+        if up > 5.0:
+            warn("capelli %s: dopo l'adattamento stanno %.0f cm sopra la testa. Prova 'Adattamento alla testa' = "
+                 "'Solo scala e posizione' o 'Come nella libreria', oppure abbassali con Su/giu'"
+                 % (os.path.splitext(os.path.basename(path))[0], up))
         if isinstance(cache, dict):
             cache[key] = V
         elif isinstance(cache, str):
@@ -4869,7 +5383,7 @@ def hair_cfg_from_job(job):
         hh, ll, ss = colorsys.rgb_to_hls(r, g, b)
         col = {"mode": "colora", "h": hh * 360, "s": ss * 100, "l": (ll - 0.5) / 0.45 * 100}
     return {"lib": job["hair_lib"], "level": lvl, "tex": job.get("hair_tex", ""), "color": col,
-            "autofit": job.get("hair_autofit", True), "follow": job.get("hair_follow", True),
+            "autofit": job.get("hair_autofit", True), "fit": job.get("hair_fit"), "follow": job.get("hair_follow", True),
             "cull": job.get("hair_cull_scalp", True)}
 
 
@@ -5416,6 +5930,10 @@ def hairshell_add(fbx, garment, name, libdir, target=3000):
     head = np.isin(T["DOM"], [BONE_ORDER.index(n) for n in HEAD_NODES])
     h["SV"], h["SN"] = T["V"][head], T["N"][head]
     h["SJ"] = np.array([int(BONE_ORDER[i][4:]) for i in T["DOM"][head]])
+    off = hair_head_offset(np, h)
+    if off is not None:                                  # capelli staccati dalla testa: rimessi a posto prima di salvare
+        h["V"] = np.asarray(h["V"], float) + off
+        warn("i capelli erano staccati dalla testa di %.0f cm: rimessi sulla testa" % float(np.linalg.norm(off)))
     path = os.path.join(libdir, safe_name(name) + ".npz")
     save_hair(np, h, path)
     h = load_hair(np, path)
@@ -5486,7 +6004,7 @@ def _hair_geometry(bpy, np, hc, T, job, mem):
     """Capelli adattati e ridotti per l'anteprima: la geometria non dipende dal colore, quindi resta in memoria
     e cambiando solo il colore si rifanno le texture e basta."""
     gk = json.dumps([hc.get("lib"), os.path.getmtime(hc["lib"]), hc.get("level", "Alti"), hc.get("pct"),
-                     hc.get("total_pct"), bool(hc.get("autofit", True)),
+                     hc.get("total_pct"), hair_fit_mode(hc),
                      bool(hc.get("follow", True))] + [round(float(hc.get(k, hc.get("scale", 100.0) if k[0] == "s" else 0.0)), 1)
                                                       for k in ("sx", "sy", "sz", "dx", "dy", "dz")])
     cache = mem.setdefault("hair", {})
@@ -5632,7 +6150,8 @@ def hair_preview(job, mem=None):
     if not job.get("hair_lib"):
         raise RuntimeError("scegli dei capelli dalla libreria")
     g = _hair_geometry(bpy, np, {"lib": job["hair_lib"], "level": job.get("level", "Alti"),
-                                 "autofit": job.get("hair_autofit", True), "follow": True}, T, job, mem)
+                                 "autofit": job.get("hair_autofit", True), "fit": job.get("hair_fit"),
+                                 "follow": True}, T, job, mem)
     HV, HF, HUV, HT = g["V"], g["F"], g["UV"], g["MI"]
     texs = [t[..., :3] for t in g["TEX"]]
     TV, TF = T["V"], T["F"]
@@ -5965,7 +6484,7 @@ def _convert_outfit(ctx, of, export=True):
                            for g in glist}, of.get("adjust"), bool(job.get("weights_from_body", True)),
                            rigid_garments(job), of.get("rigid"), of.get("rigid_bone"), transp, of.get("layers"),
                            sorted(no_cull), cull_margins(of), margin, int(job.get("atlas_outfit", 256)), tp, list(SPECKS),
-                           of.get("layer_gap", 6.0), shape_active(of.get("shape"))],
+                           of.get("layer_gap", 6.0), shape_active(of.get("shape")), build_active(job.get("build"))],
                           sort_keys=True, default=str)
         hitA = (not export and pc.get("A_key") == keyA and
                 all(o_.name in bpy.data.objects for o_ in pc["A"]["objs"]))
@@ -6041,6 +6560,7 @@ def _convert_outfit(ctx, of, export=True):
                     continue
                 if g not in rigid_garments(job) and g not in (of.get("rigid") or []):
                     apply_body_shape(np, ob_, of.get("shape"))      # segue pettorali, cosce... come la pelle
+                apply_body_build(np, ob_, job.get("build"))         # corporatura (anche gli accessori rigidi: testa)
                 adjust_garment(np, ob_, adj)
                 ob_["_adjkey"] = "g:" + g
                 if job.get("weights_from_body", True) and g not in rigid_garments(job):
@@ -6180,6 +6700,7 @@ def _convert_outfit(ctx, of, export=True):
     rgb = (ctx["base_rgb"] if live else base_rgb).copy()
     if hair is not None:
         temp.append(hair)
+        apply_body_build(np, hair, job.get("build"))            # testa piu' grande o piccola: i capelli la seguono
         rx, ry, rs = ab["reserve_xy"]
         hp = build_atlas(bpy, np, [hair], size_b, None, None, imp_of=lambda z: 1.0, region=(rx, ry, rs))
         rgb[size_b - ry - rs:size_b - ry, rx:rx + rs] = hp["patch"]
@@ -6221,6 +6742,14 @@ def _convert_outfit(ctx, of, export=True):
         rgb = apply_looks(np, rgb, masks, {k: looks.get(k) for k in ("lips", "nails", "makeup")}, LID)
         log("  colori: %s" % ", ".join(lab for k, lab in (("lips", "labbra"), ("nails", "unghie"),
                                                            ("makeup", "trucco occhi")) if looks.get(k)))
+    stv = stock_values(of.get("stockings"))
+    if stv["on"] and stv["op"] > 0.5:
+        sm_, sb_ = stocking_mask(np, masks, stv)
+        if sm_ is not None:
+            rgb = apply_stockings(np, rgb, sm_, sb_, stv)
+            log("  calze sulla texture: fino a %s (%.0f cm), %s, opacita' %d%%%s" % (
+                stock_place(stv["h"]), stock_height(stv["h"]), stv["color"], round(stv["op"]),
+                ", senza piedi" if not stv["feet"] else ""))
     png_b = os.path.join(outdir, "%s_%s_corpo.png" % (name, oname))
     if base_alpha is not None:
         rgb = np.concatenate([rgb[..., :3], base_alpha[..., None]], axis=2)
@@ -6286,6 +6815,9 @@ def _convert_outfit(ctx, of, export=True):
         if apply_body_shape(np, c, of.get("shape")) and key == "body":
             log("  forma del corpo: %s" % ", ".join(lab for k_, lab, _b, _p, _w in SHAPE_GROUPS
                                                      if k_ in shape_active(of.get("shape"))))
+        if apply_body_build(np, c, job.get("build")) and key == "body":
+            log("  corporatura: %s" % ", ".join("%s %d%%" % (dict(BUILD_KEYS)[k_], round(v_ * 100))
+                                                for k_, v_ in build_active(job.get("build")).items()))
         if job.get("face_expr") and key != "body" and apply_face_expression(np, c, job["face_expr"]) and key == "face":
             log("  espressione neutra: %s" % ", ".join("%s %+.1f mm" % (k_, float(v_)) for k_, v_ in job["face_expr"].items()))
         if key in ("face", "body") and hair is not None and scalp_mode(hcfg) == "togli":
@@ -6380,6 +6912,15 @@ def _convert_outfit(ctx, of, export=True):
                 if d.users == 0:
                     bpy.data.meshes.remove(d)
         return data
+    clear_extra_bones(bpy, oarm)
+    pc = phys_cfg(of)
+    fis = os.path.splitext(out)[0] + "_fisica.json"
+    if pc and add_phys_bones(bpy, np, oarm, final, pc["parts"], pc["pads"]):
+        with open(fis, "w", encoding="utf-8") as fh:
+            json.dump(dict(PHYS_INFO, slot=pc["slot"], forze=pc["forze"], parts=pc["parts"], outfit=of.get("name"),
+                           fbx=os.path.basename(out)), fh, indent=1)
+    elif os.path.isfile(fis):
+        os.remove(fis)
     export_fbx(bpy, oarm, final, out, amb)
     refresh_fbm(out, log)
     tot = 0
@@ -6505,7 +7046,7 @@ def preview_data(bpy, np, final, removed, texmap, outdir, live=None, body_mats=(
 def base_key(job):
     """Impostazioni che cambiano la base (corpo, ossa, atlas): se uguali, la base in memoria si riusa."""
     skip = ("outfits", "outdir", "name", "preview", "make_nbd", "eyes_color", "budget_limit", "margin_mm", "hairlib",
-            "version", "outfit_folders", "atlas_outfit", "atlas_trasp", "collection", "specks", "face_expr")
+            "version", "outfit_folders", "atlas_outfit", "atlas_trasp", "collection", "specks", "face_expr", "build")
     k = {a: b for a, b in job.items() if a not in skip}
     gs = set()
     for of in job.get("outfits") or []:
@@ -7256,14 +7797,20 @@ def to_nbd(fbx, nbd, ambient=20, on_line=print):
         nb = mod.read_nbd(nbd)
         h = mod.nbd_slot(nb, "AHI")
         mo = mod.nbd_slot(nb, "AMO")
-        if h is not None and len(h.nodes) == 36:
-            for n, t in zip(h.nodes, mod.STD_TYPES_36):
-                n.type = t
+        if h is not None and len(h.nodes) >= 36:
+            # tipi e ordine dei figli come i personaggi originali; le ossa dopo Node35 (fisica, cuscinetti) sono
+            # joint in coda ai figli del loro padre (come N08 del pnach 70C1FE97)
+            kids_of = {p_: list(k_) for p_, k_ in STD_CHILDREN.items()}
+            for n in h.nodes[36:]:
+                kids_of.setdefault(n.parent, []).append(n.id)
+            for i, n in enumerate(h.nodes):
+                n.type = mod.STD_TYPES_36[i] if i < 36 else mod.T_NODE_JOINT
                 n.child, n.next = -1, -1
-            for par, kids in STD_CHILDREN.items():
-                h.nodes[par].child = kids[0]
-                for a, b in zip(kids, kids[1:]):
-                    h.nodes[a].next = b
+            for par, kids in kids_of.items():
+                if 0 <= par < len(h.nodes):
+                    h.nodes[par].child = kids[0]
+                    for a, b in zip(kids, kids[1:]):
+                        h.nodes[a].next = b
         if mo is not None:
             k = max(0, min(255, int(ambient))) / 255.0
             for ma in mo.materials:
@@ -7290,6 +7837,594 @@ def outfit_fbx_files(job):
     return [f for f in fs if os.path.isfile(f)]
 
 
+# ------------------------------------------------------------------------------------------------
+# Fisica: registro dei modelli e pnach per PCSX2 (fuori da Blender)
+# ------------------------------------------------------------------------------------------------
+MAIN_NAMES = ["Kevin", "Mark", "Jim", "George", "David", "Alyssa", "Yoko", "Cindy"]
+PHYS_FORZE = ("poco", "medio", "forte")
+# (follow, damp, restore, gravita', cono in gradi) - poco = molle dei rig del pnach con cono 12/10 gradi, forte = prova del 21 dic
+PHYS_SPRING_DEFAULT = {
+    "poco": {"seno": (0.92, 0.82, 0.50, 0.08, 12.0), "glutei": (0.90, 0.80, 0.45, 0.10, 10.0)},
+    "medio": {"seno": (0.76, 0.885, 0.30, 0.165, 21.0), "glutei": (0.75, 0.875, 0.275, 0.15, 17.5)},
+    "forte": {"seno": (0.60, 0.95, 0.10, 0.25, 30.0), "glutei": (0.60, 0.95, 0.10, 0.20, 25.0)}}
+# campi dei preset come li mostra la finestra: (indice nella tupla, nome, minimo, massimo)
+PHYS_FIELDS = [(4, "Angolo max (gradi)", 1.0, 60.0), (0, "Segue il corpo", 0.0, 1.0),
+               (1, "Conserva la spinta", 0.0, 1.0), (2, "Ritorno", 0.0, 1.0), (3, "Gravita'", 0.0, 2.0)]
+
+
+# Slider "Rimbalzo" (0-100): curva per (follow, damp, restore) che passa per i preset iniziali di ogni parte.
+PHYS_STIFF = (0.97, 0.75, 0.70)          # 0 = quasi rigido
+PHYS_LOOSE = (0.50, 0.97, 0.05)          # 100 = molla molto morbida
+PHYS_BOUNCE_MARKS = (("poco", 30.0), ("medio", 55.0), ("forte", 85.0))
+PHYS_WEIGHT_MAX = 0.5                    # slider "Peso" 0-100 = gravita' 0-0.5
+
+
+def phys_bounce_curve(part):
+    pts = [(0.0, PHYS_STIFF)] + [(r, PHYS_SPRING_DEFAULT[f][part][:3]) for f, r in PHYS_BOUNCE_MARKS] + [(100.0, PHYS_LOOSE)]
+    return pts
+
+
+def phys_bounce_vals(part, r):
+    """Rimbalzo 0-100 -> (follow, damp, restore)"""
+    r = max(0.0, min(100.0, float(r)))
+    pts = phys_bounce_curve(part)
+    for (r0, a), (r1, b) in zip(pts, pts[1:]):
+        if r <= r1:
+            t = (r - r0) / (r1 - r0)
+            return tuple(round(x + (y - x) * t, 4) for x, y in zip(a, b))
+    return tuple(pts[-1][1])
+
+
+def phys_bounce_of(part, vals):
+    """(follow, damp, restore) -> posizione piu' vicina sulla curva del Rimbalzo (0-100)"""
+    best, br = None, 0.0
+    for i in range(0, 1001):
+        r = i / 10.0
+        c = phys_bounce_vals(part, r)
+        d = sum((x - y) ** 2 for x, y in zip(c, vals[:3]))
+        if best is None or d < best:
+            best, br = d, r
+    return br
+
+
+def phys_spring():
+    """Valori dei preset: quelli iniziali, sostituiti da quelli salvati nelle impostazioni ("phys_spring")."""
+    out = {f: dict(v) for f, v in PHYS_SPRING_DEFAULT.items()}
+    saved = load_settings().get("phys_spring") or {}
+    for f, parts in saved.items():
+        for k, vals in (parts or {}).items():
+            if f in out and k in out[f] and isinstance(vals, (list, tuple)) and len(vals) == 5:
+                try:
+                    v = [float(x) for x in vals]
+                except (TypeError, ValueError):
+                    continue
+                if all(lo <= v[i] <= hi for i, _n, lo, hi in PHYS_FIELDS):
+                    out[f][k] = tuple(v)
+    return out
+PHYS_MASK = {"seno": 0x0000F000, "glutei": 0}       # collider 12-15 (braccia e avambracci) per il seno
+# capsule del corpo (rig FB29 del pnach, scheletro standard): osso A, osso B, indice, p0, p1, raggio
+PHYS_COLLIDERS = [
+    (21, 21, 0, (-0.003, 4.180, 4.302), (-0.003, 9.180, 4.302), 8.473), (20, 21, 1, (0, 0, 0), (0, 0, 0), 4.952),
+    (11, 11, 2, (2.743, 6.538, 0.278), (2.743, 16.243, 0.278), 11.902),
+    (11, 11, 3, (-2.744, 6.538, 0.278), (-2.744, 16.243, 0.278), 11.899),
+    (3, 3, 4, (2.109, 4.078, 0.185), (2.109, 4.178, 0.185), 11.234),
+    (3, 3, 5, (-2.109, 4.078, 0.185), (-2.109, 4.178, 0.185), 10.981),
+    (3, 3, 6, (1.226, -14.267, 1.372), (1.226, -12.220, 1.372), 9.034),
+    (3, 3, 7, (-1.226, -14.267, 1.372), (-1.226, -12.220, 1.372), 9.035),
+    (4, 5, 8, (0, 0, 0), (0, 0, 0), 8.452), (7, 8, 9, (0, 0, 0), (0, 0, 0), 8.102),
+    (5, 6, 10, (0, 0, 0), (0, 0, 0), 5.978), (8, 9, 11, (0, 0, 0), (0, 0, 0), 5.978),
+    (12, 13, 12, (0, 0, 0), (0, 0, 0), 6.094), (16, 17, 13, (0, 0, 0), (0, 0, 0), 6.093),
+    (13, 14, 14, (0, 0, 0), (0, 0, 0), 5.584), (17, 18, 15, (0, 0, 0), (0, 0, 0), 5.586),
+    (14, 15, 16, (0, 0, 0), (0, 0, 0), 4.730), (18, 19, 17, (0, 0, 0), (0, 0, 0), 4.735)]
+PHYS_DIR, PHYS_DIR_END = 0x6D00000, 0x6D01000       # directory dei rig: voci da 32 byte, terminatore a zero
+PHYS_TAB, PHYS_TAB_END = 0x6D01000, 0x6D60000       # tabelle (zona dei rig del pnach 70C1FE97: non usarli insieme)
+PHYS_REGISTRY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fisica_registro.json")
+PNACH_BEGIN = "// ---- daz2ob fisica: inizio (riscritto da daz2ob a ogni conversione) ----"
+PNACH_END = "// ---- daz2ob fisica: fine ----"
+PHYS_CRC = "BBB9D740"
+# gruppo "Modelli pesanti" (dal pnach 70C1FE97, istruzioni originali verificate sull'SLPM giapponese)
+PHYS_HEAVY_LINES = ["// asset heap: 14 MB nella RAM normale -> 64 MB a 0x2000000 (all'avvio)", 'patch=0,EE,0019F18C,word,3C020400', 'patch=0,EE,0019F19C,word,3C020200', '// limiti di disegno: pezzi di geometria 640 -> 2048 (pool a 0x6A10000), blocchi 4096 -> 16384 (tabella a 0x6B00000)', 'patch=0,EE,26540000,extended,27BDFFF0', 'patch=0,EE,26540004,extended,FFBF0000', 'patch=0,EE,26540008,extended,3C0406A1', 'patch=0,EE,2654000C,extended,00002825', 'patch=0,EE,26540010,extended,3C06000C', 'patch=0,EE,26540014,extended,0C041F1C', 'patch=0,EE,26540018,extended,00000000', 'patch=0,EE,2654001C,extended,3C0406A1', 'patch=0,EE,26540020,extended,DFBF0000', 'patch=0,EE,26540024,extended,08068264', 'patch=0,EE,26540028,extended,27BD0010', 'patch=0,EE,201BA700,extended,0D950000', 'patch=0,EE,20189BB8,extended,2E420800', 'patch=0,EE,2018BF08,extended,2A030800', 'patch=0,EE,2018C380,extended,2C810801', 'patch=0,EE,201A09C0,extended,3C0506B0', 'patch=0,EE,201A09C8,extended,24A50000', 'patch=0,EE,201A09CC,extended,24064000', 'patch=1,EE,26540000,extended,27BDFFF0', 'patch=1,EE,26540004,extended,FFBF0000', 'patch=1,EE,26540008,extended,3C0406A1', 'patch=1,EE,2654000C,extended,00002825', 'patch=1,EE,26540010,extended,3C06000C', 'patch=1,EE,26540014,extended,0C041F1C', 'patch=1,EE,26540018,extended,00000000', 'patch=1,EE,2654001C,extended,3C0406A1', 'patch=1,EE,26540020,extended,DFBF0000', 'patch=1,EE,26540024,extended,08068264', 'patch=1,EE,26540028,extended,27BD0010', 'patch=1,EE,201BA700,extended,0D950000', 'patch=1,EE,20189BB8,extended,2E420800', 'patch=1,EE,2018BF08,extended,2A030800', 'patch=1,EE,2018C380,extended,2C810801', 'patch=1,EE,201A09C0,extended,3C0506B0', 'patch=1,EE,201A09C8,extended,24A50000', 'patch=1,EE,201A09CC,extended,24064000', '// buffer di disegno: 2 x 512 KB -> 2 x 4 MB (con modelli pesanti si riempivano: glitch e blocco a 0x18D4E8)', 'patch=0,EE,2018DB50,extended,3C040040', 'patch=0,EE,2018DB7C,extended,3C040040', 'patch=0,EE,2018DBFC,extended,3C030040', 'patch=1,EE,2018DB50,extended,3C040040', 'patch=1,EE,2018DB7C,extended,3C040040', 'patch=1,EE,2018DBFC,extended,3C030040']
+# PAUSE: il controllo del pnach 70C1FE97 guardava solo il byte 0x3137B2; la pausa del gioco (Select, e il fermo
+# immagine L3 di reob_patcher) accende 0x491364. Fisica ferma se e' acceso uno dei due. Cave 0x66C4000-0x66C403F.
+# Con 0x491364 salta anche la scrittura delle ossa (0x66C1944): in pausa il gioco non rifa' la posa e riscriverla
+# a ogni frame trascinava giu' seno e glutei.
+PHYS_PAUSE_GATE = [
+    (0x66C4000, 0x3C080049, "lui t0,0x49"),
+    (0x66C4004, 0x91081364, "lbu t0,0x1364(t0)   (pausa del gioco: Select, fermo L3)"),
+    (0x66C4008, 0x1500000B, "bnez t0,0x66C4038"),
+    (0x66C400C, 0x00000000, "nop"),
+    (0x66C4010, 0x3C080031, "lui t0,0x31"),
+    (0x66C4014, 0x910837B2, "lbu t0,0x37B2(t0)   (byte del pnach 70C1FE97)"),
+    (0x66C4018, 0x15000005, "bnez t0,0x66C4030"),
+    (0x66C401C, 0x00000000, "nop"),
+    (0x66C4020, 0x0411F2BF, "bal 0x66C0B20       (passo della simulazione)"),
+    (0x66C4024, 0x00000000, "nop"),
+    (0x66C4028, 0x099B0049, "j 0x66C0124         (link e vincoli)"),
+    (0x66C402C, 0x00000000, "nop"),
+    (0x66C4030, 0x099B0057, "j 0x66C015C         (byte 0x3137B2: solo scrittura delle ossa, come nel loro pnach)"),
+    (0x66C4034, 0x00000000, "nop"),
+    (0x66C4038, 0x099B1048, "j 0x66C4120         (pausa del gioco: rimette la copia delle ossa extra)"),
+    (0x66C403C, 0x00000000, "nop"),
+]
+# Copia delle ossa extra (Node36+) per la pausa: 0x66C015C (bal 0x66C1944, scrittura delle ossa) diventa
+# j 0x66C4100 = scrittura + copia del nodo intero (0x190 byte) in 0x7600000 + indice*0x190, segno (oggetto s1) in
+# 0x77A0000 + indice*4. In pausa 0x66C4120 rimette la copia se il segno coincide. Poi 0x66C0164 (disegno).
+# Contatori di prova: 0x342F40 (+1 a ogni frame giocato), 0x342F44 (+1 a ogni frame in pausa), nella RAM libera tra
+# la fine dell'SLPM e lo 0.DAT (accanto a BANCHI 0x342F00 e FZ 0x342F20 di reob_patcher).
+# Zona 0x7600000-0x77A3FFF libera anche nel pnach 70C1FE97 (che usa fino a 0x750FFFF e da 0x7A10000).
+PHYS_PAUSE_SNAP = [
+    (0x66C4100, 0x0411F610, ''),
+    (0x66C4104, 0x00000000, ''),
+    (0x66C4108, 0x3C080034, 'lui t0,0x34'),
+    (0x66C410C, 0x8D092F40, 'lw t1,0x2F40(t0) (contatore 0x342F40: frame giocati)'),
+    (0x66C4110, 0x25290001, 'addiu t1,t1,1'),
+    (0x66C4114, 0xAD092F40, 'sw t1,0x2F40(t0)'),
+    (0x66C4118, 0x10000006, ''),
+    (0x66C411C, 0x0000C825, 'or t9,zero,zero (0 = salva)'),
+    (0x66C4120, 0x3C080034, 'lui t0,0x34'),
+    (0x66C4124, 0x8D092F44, 'lw t1,0x2F44(t0) (contatore 0x342F44: frame in pausa)'),
+    (0x66C4128, 0x25290001, 'addiu t1,t1,1'),
+    (0x66C412C, 0xAD092F44, 'sw t1,0x2F44(t0)'),
+    (0x66C4130, 0x24190001, 'addiu t9,zero,1 (1 = rimetti)'),
+    (0x66C4134, 0x24180024, 'addiu t8,zero,36 (primo osso extra)'),
+    (0x66C4138, 0x0310082B, 'sltu at,t8,s0'),
+    (0x66C413C, 0x10200028, ''),
+    (0x66C4140, 0x00184080, 'sll t0,t8,2'),
+    (0x66C4144, 0x02684021, 'addu t0,s3,t0'),
+    (0x66C4148, 0x8D080000, 'lw t0,0(t0) (nodo)'),
+    (0x66C414C, 0x3C090680, 'lui t1,0x680'),
+    (0x66C4150, 0x01094023, 'subu t0,t0,t1'),
+    (0x66C4154, 0x3C090019, 'lui t1,0x19 (0x190000 = 0x1000 nodi)'),
+    (0x66C4158, 0x0109082B, 'sltu at,t0,t1'),
+    (0x66C415C, 0x1020001E, ''),
+    (0x66C4160, 0x24090190, 'addiu t1,zero,0x190'),
+    (0x66C4164, 0x0109001B, 'divu t0,t1'),
+    (0x66C4168, 0x00004810, 'mfhi t1'),
+    (0x66C416C, 0x00005012, 'mflo t2 (indice)'),
+    (0x66C4170, 0x15200019, ''),
+    (0x66C4174, 0x00000000, ''),
+    (0x66C4178, 0x000A5880, 'sll t3,t2,2'),
+    (0x66C417C, 0x3C0C077A, 'lui t4,0x77A'),
+    (0x66C4180, 0x016C5821, 'addu t3,t3,t4 (segno)'),
+    (0x66C4184, 0x3C090680, 'lui t1,0x680'),
+    (0x66C4188, 0x01096021, 'addu t4,t0,t1 (nodo)'),
+    (0x66C418C, 0x3C090760, 'lui t1,0x760'),
+    (0x66C4190, 0x01096821, 'addu t5,t0,t1 (copia)'),
+    (0x66C4194, 0x17200003, ''),
+    (0x66C4198, 0x00000000, ''),
+    (0x66C419C, 0x10000007, ''),
+    (0x66C41A0, 0xAD710000, 'sw s1,0(t3) (segno = personaggio)'),
+    (0x66C41A4, 0x8D690000, 'lw t1,0(t3)'),
+    (0x66C41A8, 0x1531000B, ''),
+    (0x66C41AC, 0x00000000, ''),
+    (0x66C41B0, 0x01807025, 'or t6,t4,zero'),
+    (0x66C41B4, 0x01A06025, 'or t4,t5,zero'),
+    (0x66C41B8, 0x01C06825, 'or t5,t6,zero'),
+    (0x66C41BC, 0x240E0032, 'addiu t6,zero,50'),
+    (0x66C41C0, 0xDD8F0000, 'ld t7,0(t4)'),
+    (0x66C41C4, 0x258C0008, 'addiu t4,t4,8'),
+    (0x66C41C8, 0xFDAF0000, 'sd t7,0(t5)'),
+    (0x66C41CC, 0x25CEFFFF, 'addiu t6,t6,-1'),
+    (0x66C41D0, 0x15C0FFFB, ''),
+    (0x66C41D4, 0x25AD0008, 'addiu t5,t5,8'),
+    (0x66C41D8, 0x1000FFD7, ''),
+    (0x66C41DC, 0x27180001, 'addiu t8,t8,1'),
+    (0x66C41E0, 0x099B0059, ''),
+    (0x66C41E4, 0x00000000, ''),
+]
+PHYS_SNAP_HOOK = (0x66C015C, 0x099B1040, "j 0x66C4100 (scrittura delle ossa + copia per la pausa)")
+# righe del pnach 70C1FE97 (pool, motore, guard, MAIN KEYS, PAUSE), compresse
+PHYS_ENGINE_B64 = (
+    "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")
+
+
+def parse_slot(slot):
+    """'N29' -> ('npc', 29, None);  'P06_01' -> ('main', 6, 1);  altrimenti ValueError."""
+    t = (slot or "").strip().upper()
+    m = re.match(r"^N(\d{1,3})$", t)
+    if m and int(m.group(1)) <= 255:
+        return "npc", int(m.group(1)), None
+    m = re.match(r"^P(\d{2})_(\d{2})$", t)
+    if m and int(m.group(1)) < 8:
+        return "main", int(m.group(1)), int(m.group(2))
+    raise ValueError("slot '%s' non valido (es. N29 oppure P06_00)" % slot)
+
+
+def slot_label(slot):
+    kind, n, c = parse_slot(slot)
+    return ("NPC N%02d" % n) if kind == "npc" else ("%s costume %02d" % (MAIN_NAMES[n], c))
+
+
+def slot_key(slot, count):
+    kind, n, _c = parse_slot(slot)
+    return 0x8000 | ((n if kind == "npc" else 0xF0 + n) & 0xFF) << 7 | (count & 0x7F)
+
+
+def phys_registry_load():
+    try:
+        with open(PHYS_REGISTRY, encoding="utf-8") as fh:
+            d = json.load(fh)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def phys_registry_save(reg):
+    with open(PHYS_REGISTRY, "w", encoding="utf-8") as fh:
+        json.dump(reg, fh, indent=1, ensure_ascii=False)
+
+
+def phys_plan(job, reg=None, on_line=print):
+    """Prima della conversione: per ogni outfit con fisica sceglie quante ossa cuscinetto servono perche' ogni costume
+    di un personaggio principale abbia un numero di ossa diverso dagli altri costumi gia' registrati (o in questo
+    lavoro). Scrive of['phys']['pads']. Ritorna il numero di outfit con fisica."""
+    reg = phys_registry_load() if reg is None else reg
+    taken = {}                                            # (personaggio) -> {numero di ossa: slot}
+    for sl, e in reg.items():
+        try:
+            kind, n, _ = parse_slot(sl)
+        except ValueError:
+            continue
+        if kind == "main":
+            taken.setdefault(n, {})[int(e.get("count", 0))] = sl
+    count_of = 0
+    for of in job.get("outfits") or []:
+        p = of.get("phys") or {}
+        parts = [k for k in ("seno", "glutei") if p.get(k)]
+        if not parts:
+            continue
+        count_of += 1
+        slot = str(p.get("slot") or "").upper()
+        kind, n, _ = parse_slot(slot)
+        p["slot"] = slot
+        base = 36 + 2 * len(parts)
+        cnt = base
+        if kind == "main":
+            used = {c: s_ for c, s_ in taken.get(n, {}).items() if s_ != slot}
+            old = int((reg.get(slot) or {}).get("count", 0))
+            cnt = old if (old >= base and old not in used) else base
+            while cnt in used:
+                cnt += 1
+            if cnt > 127:
+                raise ValueError("%s: troppi costumi con la fisica (numero di ossa oltre 127)" % slot_label(slot))
+            taken.setdefault(n, {})[cnt] = slot
+        p["pads"] = cnt - base
+        if p["pads"]:
+            on_line("fisica %s: %d ossa cuscinetto (scheletro di %d ossa, diverso dagli altri costumi)"
+                    % (slot_label(slot), p["pads"], cnt))
+    return count_of
+
+
+def _phys_rig(entry, key, base):
+    """Tabelle di un rig (catene, link, collider, aligns) a partire da 'base' -> (bytes, voce della directory)."""
+    f32 = lambda x: struct.pack("<f", x)
+    fz = phys_forze(entry, entry.get("parts", ("seno", "glutei")))
+    spring = phys_spring()
+    chains = b""
+    for b in entry["bones"]:
+        fo, dm, rs, gr, cone = spring[fz.get(b["part"], "medio")][b["part"]]
+        tip = [t - h for t, h in zip(b["tip"], b["head"])]
+        r = struct.pack("<HBBII", key, 1, 1, 0xFFFF, PHYS_MASK[b["part"]])
+        r += f32(fo) + f32(dm) + f32(rs) + f32(gr) + f32(math.cos(math.radians(cone))) + f32(1.0)
+        r += f32(tip[0]) + f32(tip[1]) + f32(tip[2])
+        r += struct.pack("<8h", int(b["name"][4:]), -1, -1, -1, -1, -1, -1, -1)
+        r += f32(math.sin(math.radians(cone))) + bytes(12)
+        chains += r
+    chains += bytes(0x50)
+    links = bytes(16)
+    cols = b"".join(struct.pack("<HHHH", key, a_, b_, i_) + b"".join(f32(v) for v in p0 + p1) + f32(rad) + bytes(4)
+                    for a_, b_, i_, p0, p1, rad in PHYS_COLLIDERS) + bytes(0x28)
+    aligns = bytes(16)
+    a_li = base + len(chains)
+    a_co = a_li + len(links)
+    a_al = a_co + len(cols)
+    blob = chains + links + cols + aligns
+    blob += bytes((-len(blob)) % 16)
+    return blob, struct.pack("<HHIIII", key, 0, base, a_li, a_co, a_al) + bytes(12)
+
+
+def _pnach_words(addr, data):
+    return ["patch=1,EE,2%07X,extended,%08X" % (addr + i, struct.unpack_from("<I", data, i)[0])
+            for i in range(0, len(data), 4)]
+
+
+def phys_engine_sections():
+    import base64
+    txt = zlib.decompress(base64.b64decode("".join(PHYS_ENGINE_B64))).decode()
+    out, cur = {}, None
+    for ln in txt.splitlines():
+        if ln.startswith("#"):
+            cur = ln[1:]
+            out[cur] = []
+        else:
+            out[cur].append(ln)
+    return out
+
+
+def phys_heavy_on():
+    """Gruppo 'Modelli pesanti' nel pnach: attivo di default (impostazione 'heavy_models')."""
+    return bool(load_settings().get("heavy_models", True))
+
+
+def phys_pnach_block(reg, heavy=True):
+    """Righe del pnach tra i segnaposto: gruppo 'Modelli pesanti' (se attivo) e gruppo della fisica con motore e rig
+    di tutti i modelli registrati (se ce ne sono). Lista vuota se non c'e' niente da scrivere."""
+    L = []
+    if heavy:
+        L += ["[daz2ob\\Modelli pesanti - RAM 128 MB, accendere PRIMA di avviare il gioco]",
+              "description=Per tutti i modelli (con o senza fisica): memoria dei modelli 14 MB -> 64 MB a 0x2000000, "
+              "pezzi di geometria 640 -> 2048, blocchi di memoria 4096 -> 16384, buffer di disegno 2 x 512 KB -> 2 x 4 MB. "
+              "Pool delle ossa 1152 -> 4096 (a 0x6800000) e bone-matrix guard. Dal pnach 70C1FE97 (gruppi Big asset "
+              "heap, High-poly models, bone-node pool, Bone-matrix guard). Quasi tutto agisce all'avvio: va acceso "
+              "prima di avviare il gioco, non da un salvataggio di stato. Serve anche alla fisica."] + \
+            list(PHYS_HEAVY_LINES) + \
+            ["// pool delle ossa: 0x1000 nodi a 0x6800000 (anche per la fisica, che lavora solo su questi)"] + \
+            phys_engine_sections()["pool"] + ["// bone-matrix guard"] + phys_engine_sections()["guard"] + [""]
+    if not reg:
+        return [PNACH_BEGIN] + L + [PNACH_END] if L else []
+    eng = phys_engine_sections()
+    items = sorted(reg.items())
+    mains = any(parse_slot(sl)[0] == "main" for sl, _ in items)
+    L = [PNACH_BEGIN] + L + [
+         "[daz2ob\\Fisica seno e glutei (%d modelli) - RAM 128 MB, accendere PRIMA di avviare il gioco]" % len(items),
+         "description=daz2ob %s. Modelli: %s. Motore Cloth v3.2%s e PAUSE dal pnach 70C1FE97 (non usarlo insieme ai "
+         "gruppi Cloth di quel pnach). %s Serve la RAM da 128 MB di PCSX2; va acceso prima di avviare il gioco."
+         % (__version__, ", ".join("%s (%s)" % (slot_label(sl), phys_forze_txt(e)) for sl, e in items)
+            or "nessuno", ", MAIN KEYS" if mains else "",
+            "Accendi anche il gruppo Modelli pesanti (contiene il pool delle ossa)." if heavy else
+            "Contiene il pool delle ossa e il bone-matrix guard.")]
+    if not heavy:
+        L += ["// pool delle ossa: 0x1000 nodi a 0x6800000 (il motore lavora solo su questi)"] + eng["pool"]
+        L += ["// bone-matrix guard"] + eng["guard"]
+    ha, hw, hc = PHYS_SNAP_HOOK
+    L += ["// motore Cloth v3.2: codice 0x66C0000-0x66C1CBF, aggancio 0.DAT 0x346A18"] + \
+        [l for l in eng["engine"] if not l.startswith("patch=1,EE,2%07X," % ha)] + \
+        ["patch=1,EE,2%07X,extended,%08X   // %s" % (ha, hw, hc)]
+    if mains:
+        L += ["// MAIN KEYS: i personaggi principali cercano la chiave personaggio + ossa"] + eng["mainkeys"]
+    gate = ["patch=1,EE,2%07X,extended,%08X   // %s" % (a & 0xFFFFFFF, w, c) for a, w, c in PHYS_PAUSE_GATE]
+    pause = [l for l in eng["pause"] if not (0x66C4000 <= int(l.split(",")[2], 16) - 0x20000000 + 0 < 0x66C4040
+                                              if l.startswith("patch") else False)]
+    L += ["// PAUSE: in pausa (Select, fermo immagine L3 o byte 0x3137B2) la fisica si ferma; il personaggio si "
+          "trova dal modello disegnato"] + gate + pause + \
+         ["// copia delle ossa extra per la pausa (0x66C4100-0x66C41E7; dati in 0x7600000 e 0x77A0000; contatori "
+          "0x342F40 frame giocati, 0x342F44 frame in pausa)"] + \
+         ["patch=1,EE,2%07X,extended,%08X%s" % (a & 0xFFFFFFF, w, ("   // " + c) if c else "")
+          for a, w, c in PHYS_PAUSE_SNAP]
+    base, dirb = PHYS_TAB, b""
+    for sl, e in items:
+        key = slot_key(sl, int(e["count"]))
+        blob, ent = _phys_rig(e, key, base)
+        if base + len(blob) > PHYS_TAB_END:
+            raise ValueError("troppi modelli con la fisica: spazio delle tabelle finito")
+        L += ["// rig %04X: %s, %d ossa, %s (%s)" % (key, slot_label(sl), e["count"], phys_forze_txt(e),
+                                                   e.get("fbx", ""))] + _pnach_words(base, blob)
+        dirb += ent
+        base += len(blob)
+    dirb += bytes(32)
+    if PHYS_DIR + len(dirb) > PHYS_DIR_END:
+        raise ValueError("troppi modelli con la fisica (massimo %d)" % ((PHYS_DIR_END - PHYS_DIR) // 32 - 1))
+    L += ["// directory dei rig"] + _pnach_words(PHYS_DIR, dirb) + [PNACH_END]
+    return L
+
+
+def phys_write_pnach(reg, cheats_dir="", crc=PHYS_CRC, on_line=print, heavy=None):
+    """Riscrive il blocco della fisica in <cheats>/<CRC>.pnach (il resto del file resta com'e')."""
+    crc = (crc or PHYS_CRC).strip().upper()
+    d = cheats_dir.strip() if cheats_dir and os.path.isdir(cheats_dir.strip()) else os.path.dirname(os.path.abspath(__file__))
+    path = os.path.join(d, crc + ".pnach")
+    old = ""
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            old = fh.read()
+    heavy = phys_heavy_on() if heavy is None else heavy
+    lines = phys_pnach_block(reg, heavy)
+    blk = "\n".join(lines) + "\n" if lines else ""
+    if PNACH_BEGIN in old and PNACH_END in old:
+        a = old.index(PNACH_BEGIN)
+        b = old.index(PNACH_END) + len(PNACH_END)
+        new = old[:a] + blk.rstrip("\n") + old[b:]
+    elif old:
+        new = old.rstrip("\n") + "\n\n" + blk
+    else:
+        new = ("gametitle=Biohazard Outbreak File 2 (NTSC-J SLPM-65692)\ncomment=Scritto da daz2ob (fisica dei "
+               "modelli). Il blocco tra le righe 'daz2ob fisica' viene riscritto a ogni conversione.\n\n" + blk)
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(new)
+    on_line("pnach: %s (%d modelli con la fisica%s)" % (path, len(reg), ", Modelli pesanti" if heavy else ""))
+    if not (cheats_dir and os.path.isdir(cheats_dir.strip())):
+        on_line("   nota: cartella cheats di PCSX2 non impostata (Fisica... di un outfit): copia il file li'")
+    return path
+
+
+def phys_registry_set_forze(slot, outfit, parts, forze):
+    """Aggiorna la forza di un modello gia' nel registro, senza riconvertire (le ossa non dipendono dalla forza).
+    Restituisce 'assente' (slot non registrato o di un altro outfit), 'parti' (seno / glutei diversi: serve la
+    riconversione), 'uguale' o 'aggiornato'."""
+    reg = phys_registry_load()
+    sl = str(slot or "").upper()
+    e = reg.get(sl)
+    if not e or safe_name(str(e.get("outfit", ""))) != safe_name(str(outfit or "")):
+        return "assente"
+    if list(e.get("parts") or []) != list(parts or []):
+        return "parti"
+    fz = phys_forze({"forze": forze}, parts)
+    if phys_forze(e, parts) == fz:
+        return "uguale"
+    e["forze"] = fz
+    phys_registry_save(reg)
+    return "aggiornato"
+
+
+def phys_publish(job, on_line=print):
+    """Dopo la conversione: aggiorna il registro con gli outfit che hanno la fisica e riscrive il pnach."""
+    reg = phys_registry_load()
+    name = safe_name(job.get("name") or os.path.splitext(os.path.basename(job.get("fbx", "x")))[0])
+    n = 0
+    for of in job.get("outfits") or []:
+        if phys_cfg(of) is None:
+            continue
+        oname = safe_name(of.get("name", "outfit"))
+        f = os.path.join(job["outdir"], oname if job.get("outfit_folders") else "", "%s_%s_fisica.json" % (name, oname))
+        if not os.path.isfile(f):
+            on_line("ATTENZIONE: fisica di '%s' non trovata (%s)" % (of.get("name"), os.path.basename(f)))
+            continue
+        with open(f, encoding="utf-8") as fh:
+            info = json.load(fh)
+        sl = info["slot"].upper()
+        info["personaggio"] = name
+        info["forze"] = phys_forze(info, info["parts"])
+        reg[sl] = {k: info[k] for k in ("bones", "pads", "count", "forze", "parts", "outfit", "fbx", "personaggio")}
+        on_line("fisica: %s -> %s (%s, %d ossa, chiave %04X)" % (of.get("name"), slot_label(sl),
+                phys_forze_txt(info), info["count"], slot_key(sl, info["count"])))
+        n += 1
+    if not n and not phys_heavy_on():
+        return None
+    if n:
+        phys_registry_save(reg)
+    st = load_settings()
+    cd = job.get("phys_cheats", st.get("phys_cheats", ""))
+    return phys_write_pnach(reg, cd, job.get("phys_crc", st.get("phys_crc", PHYS_CRC)), on_line)
+
+
 def load_settings():
     try:
         with open(SETTINGS, encoding="utf-8") as fh:
@@ -7300,8 +8435,10 @@ def load_settings():
 
 def save_settings(d):
     try:
+        cur = load_settings()
+        cur.update(d)
         with open(SETTINGS, "w", encoding="utf-8") as fh:
-            json.dump(d, fh, indent=1)
+            json.dump(cur, fh, indent=1)
     except Exception:
         pass
 
@@ -7402,6 +8539,8 @@ def gui():
     var("shoulder_lift", str(st.get("shoulder_lift", 8)))
     var("hands_on", False, tk.BooleanVar)
     var("hands", 0.0, tk.DoubleVar)
+    for k_, _t in BUILD_KEYS:
+        var("build_" + k_, 100.0, tk.DoubleVar)
     var("shoulder_shift", str(st.get("shoulder_shift", 0)))
     SHMODES = [("no", "come DAZ"), ("liscia", "sfumati"), ("p06", "copiati da P06")]
     var("shoulder_mode", dict(SHMODES).get(st.get("shoulder_mode", "no"), SHMODES[0][1]))
@@ -7556,14 +8695,50 @@ def gui():
     V["name"].trace_add("write", lambda *a: lbl_dir.configure(text="Uscita: " + outdir()))
     V["collection"].trace_add("write", lambda *a: lbl_dir.configure(text="Uscita: " + outdir()))
 
+    SCROLLS = []                                       # (canvas, contenuto) delle parti che scorrono
+
+    def scrollable(outer, padding=0):
+        """Contenuto che scorre (rotellina o barra) se la finestra e' bassa."""
+        cv = tk.Canvas(outer, highlightthickness=0, borderwidth=0, yscrollincrement=24)
+        sbar = ttk.Scrollbar(outer, orient="vertical", command=cv.yview)
+        inner = ttk.Frame(cv, padding=padding)
+        win = cv.create_window(0, 0, window=inner, anchor="nw")
+        cv.configure(yscrollcommand=sbar.set)
+        inner.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
+        cv.bind("<Configure>", lambda e: cv.itemconfigure(win, width=e.width))
+        cv.pack(side="left", fill="both", expand=True)
+        sbar.pack(side="left", fill="y")
+        SCROLLS.append((cv, inner))
+        return inner
+
+    def on_wheel(e):
+        """Rotellina: scorre la parte sotto il mouse (elenchi e caselle di testo scorrono da soli)."""
+        w = root.winfo_containing(e.x_root, e.y_root)
+        if w is None or w.winfo_class() in ("Treeview", "Text", "Listbox", "TCombobox", "Scale", "TScale"):
+            return
+        step = -1 if (getattr(e, "delta", 0) > 0 or getattr(e, "num", 0) == 4) else 1
+        while w is not None:
+            for cv, inner in SCROLLS:
+                if w is cv and inner.winfo_height() > cv.winfo_height():
+                    cv.yview_scroll(step, "units")
+                    return
+            try:
+                w = w.master
+            except Exception:
+                return
+    root.bind_all("<MouseWheel>", on_wheel, add="+")
+    root.bind_all("<Button-4>", on_wheel, add="+")
+    root.bind_all("<Button-5>", on_wheel, add="+")
+
     nb = ttk.Notebook(root)
     nb.pack(fill="both", expand=True, padx=8)
     tab_o = ttk.Frame(nb, padding=4)
-    tab_b = ttk.Frame(nb, padding=8)
+    tab_b_out = ttk.Frame(nb)
     tab_h = ttk.Frame(nb, padding=8)
     nb.add(tab_o, text="  Outfit  ")
-    nb.add(tab_b, text="  Corpo e budget  ")
+    nb.add(tab_b_out, text="  Corpo e budget  ")
     nb.add(tab_h, text="  Libreria capelli  ")
+    tab_b = scrollable(tab_b_out, padding=8)
 
     # ================================================================== scheda Outfit
     pan = ttk.PanedWindow(tab_o, orient="horizontal")
@@ -7597,27 +8772,7 @@ def gui():
     sub.add(t_c, text=" Capelli ")
     sub.add(t_k, text=" Colori ")
 
-    def scrollable(outer):
-        """Contenuto che scorre (rotellina o barra) se la finestra e' bassa."""
-        cv = tk.Canvas(outer, highlightthickness=0, borderwidth=0)
-        sbar = ttk.Scrollbar(outer, orient="vertical", command=cv.yview)
-        inner = ttk.Frame(cv)
-        win = cv.create_window(0, 0, window=inner, anchor="nw")
-        cv.configure(yscrollcommand=sbar.set)
-        inner.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
-        cv.bind("<Configure>", lambda e: cv.itemconfigure(win, width=e.width))
-        cv.pack(side="left", fill="both", expand=True)
-        sbar.pack(side="left", fill="y")
-
-        def wheel(e):
-            if inner.winfo_height() > cv.winfo_height():
-                cv.yview_scroll(-1 if (getattr(e, "delta", 0) > 0 or getattr(e, "num", 0) == 4) else 1, "units")
-        for w_ in (cv, inner):
-            w_.bind("<Enter>", lambda e: (root.bind_all("<MouseWheel>", wheel), root.bind_all("<Button-4>", wheel),
-                                          root.bind_all("<Button-5>", wheel)))
-            w_.bind("<Leave>", lambda e: (root.unbind_all("<MouseWheel>"), root.unbind_all("<Button-4>"),
-                                          root.unbind_all("<Button-5>")))
-        return inner
+    t_v = scrollable(t_v)
     t_c = scrollable(t_c)
     t_k = scrollable(t_k)
     lbl_est = tk.Label(mid, text="", anchor="w", justify="left", font=("TkDefaultFont", 9, "bold"))
@@ -7690,7 +8845,12 @@ def gui():
     ttk.Scale(ffr, from_=-30, to=30, orient="horizontal", length=120, variable=v_ft,
               command=lambda v: (v_ft.set(round(float(v))), lb_ft.configure(text="%+d" % v_ft.get()))).pack(side="left", padx=3)
     lb_ft.pack(side="left")
-    ttk.Button(ffr, text="Forma corpo...", command=lambda: shape_dialog()).pack(side="left", padx=(14, 0))
+    ttk.Button(ffr, text="Forma corpo...", command=lambda: shape_dialog()).pack(
+        side="left", padx=(0, 4), before=ffr.winfo_children()[0])            # a sinistra: sempre visibile
+    ttk.Button(ffr, text="Calze...", command=lambda: stock_dialog()).pack(side="left", padx=(0, 4),
+                                                                          before=ffr.winfo_children()[0])
+    ttk.Button(ffr, text="Fisica...", command=lambda: phys_dialog()).pack(side="left", padx=(0, 14),
+                                                                          before=ffr.winfo_children()[0])
     v_zone, v_cm = {}, {}
     for i, (z, lab) in enumerate((("neck", "collo"), ("torso", "busto"), ("arms", "braccia"), ("legs", "gambe"),
                                   ("feet", "piedi"))):
@@ -7712,6 +8872,7 @@ def gui():
     v_level = tk.StringVar(value="Alti")        # solo per i lavori vecchi
     v_htex = tk.StringVar(value="")
     v_auto = tk.BooleanVar(value=True)
+    v_fit = tk.StringVar(value=HAIR_FIT[0][1])
     v_follow = tk.BooleanVar(value=True)
     v_hcull = tk.StringVar(value="colorata come i capelli")
     SCALP = [("colora", "colorata come i capelli"), ("togli", "tolta"), ("niente", "lasciata com'e'")]
@@ -7776,9 +8937,9 @@ def gui():
     fpos = ttk.LabelFrame(t_c, text="Ritocco della posizione (dopo l'adattamento automatico)", padding=4)
     fpos.pack(fill="x", pady=2)
     pos_sc, pos_lb = {}, {}
-    for i, (k, lab, lo_, hi_) in enumerate((("sx", "Larghezza %", 80, 125), ("sy", "Altezza %", 80, 125),
-                                             ("sz", "Profondita' %", 80, 125), ("dx", "Destra/sinistra cm", -4, 4),
-                                             ("dy", "Su/giu' cm", -4, 4), ("dz", "Avanti/indietro cm", -4, 4))):
+    for i, (k, lab, lo_, hi_) in enumerate((("sx", "Larghezza %", 60, 140), ("sy", "Altezza %", 60, 140),
+                                             ("sz", "Profondita' %", 60, 140), ("dx", "Destra/sinistra cm", -8, 8),
+                                             ("dy", "Su/giu' cm", -15, 15), ("dz", "Avanti/indietro cm", -8, 8))):
         ttk.Label(fpos, text=lab).grid(row=(i // 3) * 3, column=i % 3, sticky="w", padx=3)
         sc_ = ttk.Scale(fpos, from_=lo_, to=hi_, orient="horizontal", length=130,
                         command=lambda v, k=k: pos_lb[k].configure(text=("%.0f" if k[0] == "s" else "%+.1f") % float(v)))
@@ -7800,8 +8961,12 @@ def gui():
     ttk.Button(fpos, text="Reimposta", command=reset_pos).grid(row=1, column=3, padx=6)
     ttk.Button(t_c, text="Crea capelli low poly dai capelli DAZ selezionati a sinistra...",
                command=lambda: make_shell()).pack(anchor="w", pady=(4, 2))
-    for txt, v in (("Adatta automaticamente alla testa", v_auto), ("Parti lunghe (code) seguono il busto", v_follow)):
-        ttk.Checkbutton(t_c, text=txt, variable=v).pack(anchor="w")
+    rfit = ttk.Frame(t_c)
+    rfit.pack(anchor="w", pady=2)
+    ttk.Label(rfit, text="Adattamento alla testa:").pack(side="left")
+    ttk.Combobox(rfit, textvariable=v_fit, values=[b for _, b in HAIR_FIT], state="readonly", width=24).pack(side="left", padx=4)
+    ttk.Label(rfit, text="(se i capelli finiscono troppo in alto prova gli altri due)", foreground="#666").pack(side="left")
+    ttk.Checkbutton(t_c, text="Parti lunghe (code) seguono il busto", variable=v_follow).pack(anchor="w")
     rsc = ttk.Frame(t_c)
     rsc.pack(anchor="w", pady=2)
     ttk.Label(rsc, text="Pelle della testa sotto i capelli:").pack(side="left")
@@ -8069,7 +9234,7 @@ def gui():
                                                       refresh_estimate())).pack(side="left")
 
     def shape_dialog():
-        """Forma del corpo DAZ in questo outfit: pettorali, bacino, cosce, stinchi, labbra (scala, rotazione,
+        """Forma del corpo DAZ in questo outfit: pettorali, bacino, glutei, cosce, stinchi, labbra (scala, rotazione,
         posizione attorno all'osso). Coppie sinistra/destra a specchio."""
         of = cur_outfit()
         if of is None:
@@ -8098,15 +9263,17 @@ def gui():
         scs = {}
 
         def rng(k, kk):
-            if kk == "s":
+            if kk in SHAPE_PCT:
                 return 50, 150
+            if kk == "fdz":
+                return -3, 3
             if kk.startswith("r"):
                 return (-20, 20) if k.startswith("lip") else (-30, 30)
             return (-1, 1) if k.startswith("lip") else (-3, 3)
 
         def show(kk):
             val = float(scs[kk][0].get())
-            scs[kk][1].configure(text=("%.0f %%" if kk == "s" else ("%+.0f gradi" if kk.startswith("r") else "%+.2f cm")) % val)
+            scs[kk][1].configure(text=("%.0f %%" if kk in SHAPE_PCT else ("%+.0f gradi" if kk.startswith("r") else "%+.2f cm")) % val)
 
         def mods():
             o2 = cur_outfit()
@@ -8118,7 +9285,7 @@ def gui():
             if o2 is None:
                 return
             k = cur["k"]
-            v = {kk: round(float(scs[kk][0].get()), 1 if kk == "s" or kk.startswith("r") else 2) for kk in SHAPE_KEYS}
+            v = {kk: round(float(scs[kk][0].get()), 1 if kk in SHAPE_PCT or kk.startswith("r") else 2) for kk in SHAPE_KEYS}
             sh = o2.setdefault("shape", {})
             if shape_active({k: v}):
                 sh[k] = v
@@ -8133,14 +9300,15 @@ def gui():
             for kk, (sc_, lb_, nm) in scs.items():
                 lo_, hi_ = rng(k, kk)
                 sc_.configure(from_=lo_, to=hi_)
-                sc_.set(float(v.get(kk, 100.0 if kk == "s" else 0.0)))
-                on = kk == "s" or (kk[0] in what[k])
+                sc_.set(float(v.get(kk, 100.0 if kk in SHAPE_PCT else 0.0)))
+                on = kk == "s" or {"sxy": "xy", "sz": "z", "fdz": "front", "fsc": "front"}.get(kk, kk[0]) in what[k]
                 sc_.state(["!disabled"] if on else ["disabled"])
                 if kk == "px":
                     nm.configure(text="Fuori / dentro" if pair[k] else "Sinistra / destra")
                 show(kk)
             mods()
-        names = {"s": "Scala", "rx": "Inclina avanti / indietro", "ry": "Gira", "rz": "Inclina di lato",
+        names = {"s": "Scala", "sxy": "Scala larghezza e altezza", "sz": "Scala spessore",
+                 "fdz": "Davanti: avanti / indietro", "fsc": "Davanti: sporgenza", "rx": "Inclina avanti / indietro", "ry": "Gira", "rz": "Inclina di lato",
                  "px": "Fuori / dentro", "py": "Su / giu'", "pz": "Avanti / indietro"}
         for i, kk in enumerate(SHAPE_KEYS):
             nm = ttk.Label(frm, text=names[kk])
@@ -8160,7 +9328,7 @@ def gui():
 
         def reset_one():
             for kk, (sc_, _l, _n) in scs.items():
-                sc_.set(100.0 if kk == "s" else 0.0)
+                sc_.set(100.0 if kk in SHAPE_PCT else 0.0)
                 show(kk)
             save()
 
@@ -8176,6 +9344,436 @@ def gui():
         ttk.Button(bf, text="Azzera tutto", command=reset_all).pack(side="left", padx=4)
         ttk.Button(bf, text="Chiudi", command=lambda: (save(), dlg.destroy())).pack(side="left")
         load()
+
+    def stock_dialog():
+        """Calze dipinte sulla texture del corpo di questo outfit (niente mesh in piu')."""
+        of = cur_outfit()
+        if of is None:
+            return
+        from tkinter import colorchooser
+        dlg = tk.Toplevel(root)
+        dlg.title("Calze (%s)" % of["name"])
+        dlg.transient(root)
+        dlg.geometry("+%d+%d" % (root.winfo_rootx() + 380, root.winfo_rooty() + 260))
+        frm = ttk.Frame(dlg, padding=10)
+        frm.pack(fill="both")
+        v0 = stock_values(of.get("stockings"))
+        ttk.Label(frm, text="Scurisce la pelle delle gambe nella texture del corpo, solo per l'outfit '%s'.\n"
+                            "Gamba destra e sinistra usano lo stesso pezzo di texture: vengono uguali." % of["name"],
+                  foreground="#555").grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 6))
+        v_on = tk.BooleanVar(value=bool(v0["on"]))
+        v_hard = tk.BooleanVar(value=bool(v0["hard"]))
+        v_band = tk.BooleanVar(value=bool(v0["band"]))
+        v_feet = tk.BooleanVar(value=bool(v0["feet"]))
+        col = {"c": v0["color"]}
+        ttk.Checkbutton(frm, text="Calze attive", variable=v_on).grid(row=1, column=0, sticky="w")
+        cf = ttk.Frame(frm)
+        cf.grid(row=2, column=0, columnspan=3, sticky="w", pady=4)
+        ttk.Label(cf, text="Colore:").pack(side="left")
+        sw = tk.Label(cf, text="      ", bg=col["c"], relief="solid", bd=1)
+        sw.pack(side="left", padx=6)
+        sls = {}
+
+        def save(*_):
+            o2 = cur_outfit()
+            if o2 is None:
+                return
+            o2["stockings"] = {"on": bool(v_on.get()), "color": col["c"], "op": round(float(sls["op"][0].get())),
+                               "h": round(float(sls["h"][0].get()), 1), "hard": bool(v_hard.get()),
+                               "fade": round(float(sls["fade"][0].get()), 1), "band": bool(v_band.get()),
+                               "feet": bool(v_feet.get())}
+            store_soft()
+
+        def set_col(c):
+            col["c"] = c
+            sw.configure(bg=c)
+            save()
+
+        def pick():
+            r = colorchooser.askcolor(color=col["c"], parent=dlg, title="Colore delle calze")
+            if r and r[1]:
+                set_col(r[1])
+        for nm, c in (("nero", "#141414"), ("carne", "#c89878"), ("bianco", "#ecebe6")):
+            ttk.Button(cf, text=nm, width=7, command=lambda c=c: set_col(c)).pack(side="left", padx=2)
+        ttk.Button(cf, text="Altro...", command=pick).pack(side="left", padx=2)
+
+        def show(k):
+            val = float(sls[k][0].get())
+            sls[k][1].configure(text={"op": "%.0f %%" % val, "h": "%s" % stock_place(val),
+                                      "fade": "%.1f cm" % val}[k])
+        for i, (k, lab, lo, hi) in enumerate((("op", "Opacita' (quanto coprono)", 0, 100),
+                                              ("h", "Altezza del bordo", 0, 100),
+                                              ("fade", "Sfumatura del bordo", 0.5, 12))):
+            ttk.Label(frm, text=lab).grid(row=3 + i, column=0, sticky="w")
+            sc_ = ttk.Scale(frm, from_=lo, to=hi, orient="horizontal", length=260, command=lambda v, k=k: show(k))
+            sc_.grid(row=3 + i, column=1, padx=6, pady=2)
+            lb_ = ttk.Label(frm, text="", width=18)
+            lb_.grid(row=3 + i, column=2, sticky="w")
+            sls[k] = (sc_, lb_)
+            sc_.set(float(v0[k]))
+            show(k)
+            sc_.bind("<ButtonRelease-1>", save)
+        pf = ttk.Frame(frm)
+        pf.grid(row=6, column=0, columnspan=3, sticky="w", pady=(2, 4))
+        ttk.Label(pf, text="Rapido:").pack(side="left")
+
+        def preset(h, band):
+            sls["h"][0].set(h)
+            show("h")
+            v_band.set(band)
+            v_hard.set(band)
+            v_on.set(True)
+            save()
+        for nm, h, band in STOCK_PRESETS:
+            ttk.Button(pf, text=nm, command=lambda h=h, b=band: preset(h, b)).pack(side="left", padx=2)
+        of2 = ttk.Frame(frm)
+        of2.grid(row=7, column=0, columnspan=3, sticky="w")
+        for txt, var in (("Bordo netto", v_hard), ("Fascia elastica in cima", v_band), ("Piedi compresi", v_feet)):
+            ttk.Checkbutton(of2, text=txt, variable=var, command=save).pack(side="left", padx=(0, 12))
+        v_on.trace_add("write", save)
+        bf = ttk.Frame(frm)
+        bf.grid(row=8, column=0, columnspan=3, pady=(8, 0), sticky="e")
+
+        def reset():
+            o2 = cur_outfit()
+            if o2 is not None:
+                o2.pop("stockings", None)
+            store_soft()
+            dlg.destroy()
+        ttk.Button(bf, text="Togli le calze", command=reset).pack(side="left", padx=4)
+        ttk.Button(bf, text="Chiudi", command=lambda: (save(), dlg.destroy())).pack(side="left")
+
+    def phys_dialog():
+        """Fisica di questo outfit: seno / glutei, forza, slot in gioco; cartella cheats di PCSX2; registro."""
+        of = cur_outfit()
+        if of is None:
+            messagebox.showinfo("daz2ob", "Scegli prima un outfit nell'elenco.")
+            return
+        st0 = load_settings()
+        p0 = dict(of.get("phys") or {})
+        dlg = tk.Toplevel(root)
+        dlg.title("Fisica (%s)" % of["name"])
+        dlg.transient(root)
+        dlg.geometry("+%d+%d" % (root.winfo_rootx() + 360, root.winfo_rooty() + 200))
+        frm = ttk.Frame(dlg, padding=10)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text="Parti che oscillano in gioco quando il personaggio si muove (motore Cloth v3.2 del pnach "
+                            "70C1FE97).\nServe la RAM da 128 MB di PCSX2. Dopo la conversione daz2ob scrive il pnach.",
+                  foreground="#555", justify="left").grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 6))
+        v_seno = tk.BooleanVar(value=bool(p0.get("seno")))
+        v_glu = tk.BooleanVar(value=bool(p0.get("glutei")))
+        fz0 = phys_forze(p0)
+        v_fs = tk.StringVar(value=fz0["seno"])
+        v_fg = tk.StringVar(value=fz0["glutei"])
+        pf_ = ttk.Frame(frm)
+        pf_.grid(row=1, column=0, columnspan=4, sticky="w")
+        for r_, (txt_, vb_, vf_) in enumerate((("Seno", v_seno, v_fs), ("Glutei", v_glu, v_fg))):
+            ttk.Checkbutton(pf_, text=txt_, variable=vb_, width=8).grid(row=r_, column=0, sticky="w")
+            ttk.Label(pf_, text="forza:").grid(row=r_, column=1, sticky="w", padx=(8, 4))
+            for c_, f_ in enumerate(PHYS_FORZE):
+                ttk.Radiobutton(pf_, text=f_, value=f_, variable=vf_).grid(row=r_, column=2 + c_, sticky="w", padx=4)
+        sl0 = str(p0.get("slot") or "N29").upper()
+        try:
+            k0, n0, c0 = parse_slot(sl0)
+        except ValueError:
+            k0, n0, c0 = "npc", 29, None
+        v_kind = tk.StringVar(value=k0)
+        v_npc = tk.StringVar(value=str(n0 if k0 == "npc" else 29))
+        v_main = tk.StringVar(value=MAIN_NAMES[n0] if k0 == "main" else "Yoko")
+        v_cost = tk.StringVar(value="%02d" % (c0 if k0 == "main" else 0))
+        sf_ = ttk.LabelFrame(frm, text="Slot in gioco (il file NBD che sostituisci)", padding=6)
+        sf_.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(8, 0))
+        ttk.Radiobutton(sf_, text="NPC giocabile  N", value="npc", variable=v_kind).grid(row=0, column=0, sticky="w")
+        ttk.Spinbox(sf_, from_=0, to=255, textvariable=v_npc, width=5).grid(row=0, column=1, sticky="w")
+        ttk.Label(sf_, text=".NBD", foreground="#555").grid(row=0, column=2, sticky="w")
+        ttk.Radiobutton(sf_, text="Personaggio principale", value="main", variable=v_kind).grid(row=1, column=0, sticky="w")
+        ttk.Combobox(sf_, values=MAIN_NAMES, textvariable=v_main, width=9, state="readonly").grid(row=1, column=1, sticky="w")
+        cf_ = ttk.Frame(sf_)
+        cf_.grid(row=1, column=2, sticky="w")
+        ttk.Label(cf_, text=" costume").pack(side="left")
+        ttk.Spinbox(cf_, from_=0, to=14, textvariable=v_cost, width=4, format="%02.0f").pack(side="left")
+        ttk.Label(cf_, text=" (10-14 = insanguinato)", foreground="#555").pack(side="left")
+        lb_slot = ttk.Label(sf_, text="", foreground="#0a5")
+        lb_slot.grid(row=2, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        lb_reg = ttk.Label(sf_, text="", foreground="#555")
+        lb_reg.grid(row=3, column=0, columnspan=3, sticky="w")
+        gf_ = ttk.LabelFrame(frm, text="PCSX2 (per tutti i personaggi)", padding=6)
+        gf_.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(8, 0))
+        v_dir = tk.StringVar(value=st0.get("phys_cheats", ""))
+        v_crc = tk.StringVar(value=st0.get("phys_crc", PHYS_CRC))
+        ttk.Label(gf_, text="Cartella cheats:").grid(row=0, column=0, sticky="w")
+        ttk.Entry(gf_, textvariable=v_dir, width=46).grid(row=0, column=1, sticky="w")
+        ttk.Button(gf_, text="...", width=3, command=lambda: v_dir.set(
+            filedialog.askdirectory(parent=dlg, initialdir=v_dir.get() or None) or v_dir.get())).grid(row=0, column=2)
+        ttk.Label(gf_, text="CRC del gioco:").grid(row=1, column=0, sticky="w")
+        ttk.Entry(gf_, textvariable=v_crc, width=10).grid(row=1, column=1, sticky="w")
+        v_heavy = tk.BooleanVar(value=bool(st0.get("heavy_models", True)))
+        ttk.Checkbutton(gf_, text="Modelli pesanti (memoria 64 MB, limiti di disegno: per tutti i modelli, "
+                                  "poi \"Riscrivi pnach\")", variable=v_heavy).grid(row=2, column=0, columnspan=3, sticky="w")
+        rf_ = ttk.LabelFrame(frm, text="Modelli con la fisica nel pnach (registro)", padding=6)
+        rf_.grid(row=4, column=0, columnspan=4, sticky="nsew", pady=(8, 0))
+        frm.rowconfigure(4, weight=1)
+        lst = tk.Listbox(rf_, height=6, width=78)
+        lst.pack(side="left", fill="both", expand=True)
+        rb_ = ttk.Frame(rf_)
+        rb_.pack(side="left", fill="y", padx=(6, 0))
+
+        def slot_now():
+            if v_kind.get() == "npc":
+                return "N%02d" % int(v_npc.get())
+            return "P%02d_%02d" % (MAIN_NAMES.index(v_main.get()), int(float(v_cost.get())))
+
+        def show_reg():
+            lst.delete(0, "end")
+            for sl, e in sorted(phys_registry_load().items()):
+                try:
+                    lab = slot_label(sl)
+                except ValueError:
+                    lab = sl
+                lst.insert("end", "%-9s %-20s %-28s %d ossa  (%s, %s)" % (sl, lab, phys_forze_txt(e),
+                           e.get("count", 0), e.get("personaggio", ""), e.get("outfit", "")))
+
+        def save(*_):
+            o2 = cur_outfit()
+            if o2 is None:
+                return
+            try:
+                sl = slot_now()
+                lb_slot.configure(text="File da sostituire: %s  (%s)" % (
+                    ("NPC\\N%02d.NBD" % int(v_npc.get())) if v_kind.get() == "npc" else
+                    ("PL\\" + sl + ".NBD"), slot_label(sl)), foreground="#0a5")
+            except (ValueError, IndexError):
+                lb_slot.configure(text="slot non valido", foreground="#c00")
+                return
+            if v_seno.get() or v_glu.get():
+                o2["phys"] = {"seno": bool(v_seno.get()), "glutei": bool(v_glu.get()), "forza_seno": v_fs.get(),
+                              "forza_glutei": v_fg.get(), "slot": sl}
+                pc_ = phys_cfg(o2)
+                r_ = phys_registry_set_forze(sl, o2.get("name"), pc_["parts"], pc_["forze"])
+            else:
+                o2.pop("phys", None)
+                e_ = phys_registry_load().get(sl) or {}
+                r_ = "spenta" if safe_name(str(e_.get("outfit", ""))) == safe_name(str(o2.get("name", ""))) else "assente"
+            lb_reg.configure(**{
+                "aggiornato": dict(text="Forza aggiornata nel registro: premi \"Riscrivi pnach\" (non serve riconvertire, "
+                                        "l'NBD resta quello)", foreground="#0a5"),
+                "uguale": dict(text="Gia' nel registro: per cambiare solo la forza basta poi \"Riscrivi pnach\"",
+                               foreground="#555"),
+                "parti": dict(text="Seno / glutei diversi dal registro: riconverti e rimetti l'NBD in gioco "
+                                   "(cambia il numero di ossa)", foreground="#c00"),
+                "spenta": dict(text="Fisica spenta: riconverti (NBD normale) e togli lo slot dal registro con \"Togli\"",
+                               foreground="#c00"),
+                "assente": dict(text="Non ancora nel registro: entra nel pnach alla prossima conversione",
+                                foreground="#555")}[r_])
+            if r_ == "aggiornato":
+                show_reg()
+            save_settings({"phys_cheats": v_dir.get().strip(), "phys_crc": v_crc.get().strip().upper() or PHYS_CRC,
+                           "heavy_models": bool(v_heavy.get())})
+            store_soft()
+
+        def remove_sel():
+            sel = lst.curselection()
+            if not sel:
+                return
+            sl = lst.get(sel[0]).split()[0]
+            if not messagebox.askyesno("daz2ob", "Tolgo %s dal registro e riscrivo il pnach?" % sl, parent=dlg):
+                return
+            reg = phys_registry_load()
+            reg.pop(sl, None)
+            phys_registry_save(reg)
+            try:
+                phys_write_pnach(reg, v_dir.get(), v_crc.get(), tlog)
+            except Exception as e:
+                messagebox.showerror("daz2ob", str(e), parent=dlg)
+            show_reg()
+
+        def write_now():
+            save()
+            try:
+                phys_write_pnach(phys_registry_load(), v_dir.get(), v_crc.get(), tlog)
+            except Exception as e:
+                messagebox.showerror("daz2ob", str(e), parent=dlg)
+        def presets_dialog():
+            pd = tk.Toplevel(dlg)
+            pd.title("Molla della fisica: preset")
+            pd.transient(dlg)
+            pd.grab_set()
+            pf2 = ttk.Frame(pd, padding=10)
+            pf2.pack(fill="both")
+            ttk.Label(pf2, text="Ampiezza: quanto si puo' muovere al massimo.   Rimbalzo: verso destra la molla e' piu' "
+                                "morbida, segue il corpo in ritardo\ne continua a oscillare (tacche iniziali: poco 30, "
+                                "medio 55, forte 85).   Peso: quanto tira verso il basso.\nValgono per tutti i personaggi; "
+                                "dopo Salva premi \"Riscrivi pnach\" (non serve riconvertire). Clicca una riga per "
+                                "vederla nell'anteprima.", foreground="#555", justify="left").grid(
+                row=0, column=0, columnspan=6, sticky="w", pady=(0, 8))
+            for c_, t_ in enumerate(("Ampiezza", "Rimbalzo", "Peso")):
+                ttk.Label(pf2, text=t_, font=("TkDefaultFont", 9, "bold")).grid(row=1, column=2 + c_, padx=6)
+            raw = {(f_, k_): list(v_) for f_, d_ in phys_spring().items() for k_, v_ in d_.items()}
+            sel = tk.StringVar(value="medio|seno")
+            rows = {}
+            r_ = 2
+            for k_ in ("seno", "glutei"):
+                for f_ in PHYS_FORZE:
+                    key = (f_, k_)
+                    ttk.Radiobutton(pf2, text="%s %s" % (k_.capitalize() if f_ == "poco" else "    ", f_),
+                                    value="%s|%s" % (f_, k_), variable=sel).grid(row=r_, column=0, columnspan=2, sticky="w")
+                    va = tk.DoubleVar(value=raw[key][4])
+                    vb = tk.DoubleVar(value=phys_bounce_of(k_, raw[key]))
+                    vw = tk.DoubleVar(value=min(100.0, raw[key][3] / PHYS_WEIGHT_MAX * 100.0))
+                    lbls = []
+                    for c_, (var, lo, hi, fmt) in enumerate(((va, 1, 60, "%d\u00b0"), (vb, 0, 100, "%d"), (vw, 0, 100, "%d"))):
+                        fr = ttk.Frame(pf2)
+                        fr.grid(row=r_, column=2 + c_, padx=6, pady=1)
+                        lb = ttk.Label(fr, width=4, anchor="e")
+                        sc = ttk.Scale(fr, from_=lo, to=hi, variable=var, length=150)
+                        sc.pack(side="left")
+                        lb.pack(side="left")
+                        lbls.append((lb, var, fmt))
+
+                    rows[key] = {"a": va, "b": vb, "w": vw, "lbls": lbls}
+                    r_ += 1
+                if k_ == "seno":
+                    ttk.Separator(pf2).grid(row=r_, column=0, columnspan=5, sticky="we", pady=4)
+                    r_ += 1
+
+            def refresh_labels(key):
+                for lb, var, fmt in rows[key]["lbls"]:
+                    lb.configure(text=fmt % round(var.get()))
+
+            def bind(key):
+                f_, k_ = key
+                rw = rows[key]
+
+                def on_a(*_a):
+                    raw[key][4] = round(rw["a"].get(), 1)
+                    refresh_labels(key)
+
+                def on_b(*_a):
+                    raw[key][0:3] = list(phys_bounce_vals(k_, rw["b"].get()))
+                    refresh_labels(key)
+
+                def on_w(*_a):
+                    raw[key][3] = round(rw["w"].get() / 100.0 * PHYS_WEIGHT_MAX, 4)
+                    refresh_labels(key)
+                rw["a"].trace_add("write", on_a)
+                rw["b"].trace_add("write", on_b)
+                rw["w"].trace_add("write", on_w)
+                refresh_labels(key)
+            for key in rows:
+                bind(key)
+
+            # ---- anteprima: un corpo che corre e si ferma, con una molla appesa (indicativa, non e' il gioco)
+            pv = ttk.LabelFrame(pf2, text="Anteprima", padding=4)
+            pv.grid(row=1, column=6, rowspan=r_, sticky="ns", padx=(12, 0))
+            W_, H_ = 240, 230
+            cv = tk.Canvas(pv, width=W_, height=H_, background="#1e1e1e", highlightthickness=0)
+            cv.pack()
+            sel_txt = tk.StringVar()
+            ttk.Label(pv, textvariable=sel_txt, foreground="#555").pack()
+            sim = {"t": 0.0, "p": None, "q": None, "a": None}
+
+            def body_pos(t):
+                c = t % 4.0
+                def ease(u):
+                    return u * u * (3 - 2 * u)
+                if c < 0.8:
+                    x = -45 + 90 * ease(c / 0.8)
+                    run = True
+                elif c < 2.0:
+                    x, run = 45, False
+                elif c < 2.8:
+                    x = 45 - 90 * ease((c - 2.0) / 0.8)
+                    run = True
+                else:
+                    x, run = -45, False
+                y = -abs(math.sin(t * 14)) * 7 if run else 0.0
+                return W_ / 2 + x, 95 + y
+
+            def tick():
+                if not pd.winfo_exists():
+                    return
+                f_, k_ = sel.get().split("|")
+                fo, dm, rs, gr, ang = raw[(f_, k_)]
+                L = 55.0
+                bx, by = body_pos(sim["t"])
+                ax, ay = bx + 18, by + 10
+                if sim["p"] is None:
+                    sim["p"] = [ax, ay + L]
+                    sim["q"] = list(sim["p"])
+                    sim["a"] = (ax, ay)
+                px, py = sim["p"]
+                qx, qy = sim["q"]
+                dx, dy = ax - sim["a"][0], ay - sim["a"][1]
+                vx, vy = (px - qx) * dm, (py - qy) * dm
+                sim["q"] = [px, py]
+                px += vx + dx * fo
+                py += vy + dy * fo + gr * 2.5
+                tx, ty = ax, ay + L
+                px += (tx - px) * rs * 0.25
+                py += (ty - py) * rs * 0.25
+                ex, ey = px - ax, py - ay
+                d = math.hypot(ex, ey) or 1.0
+                ex, ey = ex / d, ey / d
+                lim = math.radians(max(1.0, ang))
+                th = math.atan2(ex, ey)
+                th = max(-lim, min(lim, th))
+                px, py = ax + math.sin(th) * L, ay + math.cos(th) * L
+                sim["p"], sim["a"] = [px, py], (ax, ay)
+                sim["t"] += 1 / 60.0
+                cv.delete("all")
+                cv.create_line(0, 205, W_, 205, fill="#444")
+                cv.create_rectangle(bx - 18, by - 60, bx + 18, by + 60, fill="#3a4a5a", outline="#6a7a8a")
+                cv.create_oval(bx - 13, by - 90, bx + 13, by - 64, fill="#3a4a5a", outline="#6a7a8a")
+                cv.create_line(ax, ay, ax, ay + L, fill="#333", dash=(2, 3))
+                cv.create_line(ax, ay, px, py, fill="#bbb", width=2)
+                cv.create_oval(px - 9, py - 9, px + 9, py + 9, fill="#e0a070", outline="#fff")
+                cv.create_oval(ax - 3, ay - 3, ax + 3, ay + 3, fill="#fff", outline="")
+                pd.after(16, tick)
+
+            def on_sel(*_a):
+                sim["p"] = None
+                f_, k_ = sel.get().split("|")
+                sel_txt.set("%s %s" % (k_.capitalize(), f_))
+            sel.trace_add("write", on_sel)
+            on_sel()
+            tick()
+
+            def fill(vals):
+                for key, rw in rows.items():
+                    raw[key] = list(vals[key[0]][key[1]])
+                    rw["a"].set(raw[key][4])
+                    rw["b"].set(phys_bounce_of(key[1], raw[key]))
+                    rw["w"].set(min(100.0, raw[key][3] / PHYS_WEIGHT_MAX * 100.0))
+                    raw[key] = list(vals[key[0]][key[1]])      # i trace hanno ricalcolato: rimette i valori esatti
+                    refresh_labels(key)
+
+            def save_presets():
+                out = {}
+                for f_ in PHYS_FORZE:
+                    out[f_] = {}
+                    for k_ in ("seno", "glutei"):
+                        t_ = [float(x) for x in raw[(f_, k_)]]
+                        for i_, nm_, lo_, hi_ in PHYS_FIELDS:
+                            t_[i_] = max(lo_, min(hi_, t_[i_]))
+                        out[f_][k_] = t_
+                save_settings({"phys_spring": out})
+                tlog("fisica: valori dei preset salvati (premi \"Riscrivi pnach\" per usarli)")
+                pd.destroy()
+            bb_ = ttk.Frame(pf2)
+            bb_.grid(row=r_ + 1, column=0, columnspan=7, sticky="e", pady=(10, 0))
+            ttk.Button(bb_, text="Valori iniziali", command=lambda: fill(PHYS_SPRING_DEFAULT)).pack(side="left", padx=4)
+            ttk.Button(bb_, text="Annulla", command=pd.destroy).pack(side="left", padx=4)
+            ttk.Button(bb_, text="Salva", command=save_presets).pack(side="left", padx=4)
+        ttk.Button(pf_, text="Regola i preset...", command=presets_dialog).grid(row=0, column=6, rowspan=2, padx=(24, 0))
+        ttk.Button(rb_, text="Togli", command=remove_sel).pack(fill="x")
+        ttk.Button(rb_, text="Riscrivi pnach", command=write_now).pack(fill="x", pady=(4, 0))
+        for v_ in (v_seno, v_glu, v_fs, v_fg, v_kind, v_npc, v_main, v_cost, v_dir, v_crc, v_heavy):
+            v_.trace_add("write", save)
+        bf_ = ttk.Frame(frm)
+        bf_.grid(row=5, column=0, columnspan=4, sticky="e", pady=(8, 0))
+        ttk.Button(bf_, text="Chiudi", command=lambda: (save(), dlg.destroy())).pack(side="right")
+        show_reg()
+        save()
 
     def style_dialog(g):
         """Texture personalizzata (stessa UV) e colore di tutto il capo, in questo outfit."""
@@ -8552,6 +10150,7 @@ def gui():
         v_hstd.set(bool(h.get("std", True)))
         v_hrep.set(str(h.get("std_rep", 4)))
         v_auto.set(h.get("autofit", True))
+        v_fit.set(dict(HAIR_FIT)[hair_fit_mode(h)])
         v_follow.set(h.get("follow", True))
         v_hcull.set(dict(SCALP)[scalp_mode(h)])
         put_pos(h)
@@ -8614,7 +10213,8 @@ def gui():
             of["transparent"] = tr
         hn = v_hair.get()
         of["hair"] = {"name": "" if hn == "(nessuno)" else hn, "pct": round(float(v_hpct.get())), "tex": v_htex.get().strip(),
-                      "color": hair_color.get(), "autofit": bool(v_auto.get()), "follow": bool(v_follow.get()),
+                      "color": hair_color.get(), "fit": {b: a for a, b in HAIR_FIT}.get(v_fit.get(), "auto"),
+                      "autofit": {b: a for a, b in HAIR_FIT}.get(v_fit.get(), "auto") != "none", "follow": bool(v_follow.get()),
                       "scalp": {b: a for a, b in SCALP}.get(v_hcull.get(), "colora"), "std": bool(v_hstd.get())}
         try:
             of["hair"]["std_rep"] = max(1, min(16, int(float(v_hrep.get()))))
@@ -8636,7 +10236,7 @@ def gui():
     for w in (hair_color, lips_color, nails_color, makeup_color, eyes_color):
         w.cb = store_soft
     cb_m1.bind("<<ComboboxSelected>>", store_soft)
-    for v in (v_face, v_body, v_gar, v_ttot, v_cull, v_flat, v_fa, v_ft, v_gap, v_hpct, v_auto, v_follow, v_hcull) + tuple(v_zone.values()) + tuple(v_cm.values()):
+    for v in (v_face, v_body, v_gar, v_ttot, v_cull, v_flat, v_fa, v_ft, v_gap, v_hpct, v_auto, v_fit, v_follow, v_hcull) + tuple(v_zone.values()) + tuple(v_cm.values()):
         v.trace_add("write", store_soft)
     olist.bind("<<ListboxSelect>>", lambda e: (show_outfit(), schedule_preview()))
 
@@ -8843,6 +10443,28 @@ def gui():
                                "rinforza": "rinforzo %d%%" % a_}[m_])
     V["brow_mode"].trace_add("write", brow_lab)
     brow_lab()
+    fbd = ttk.LabelFrame(tab_b, text="Corporatura (tutti gli outfit; 100% = come in DAZ; cambia lo spessore, "
+                                     "non la lunghezza: le ossa Outbreak sono fisse)", padding=6)
+    fbd.pack(fill="x", pady=(6, 0))
+    bd_lab = {}
+
+    def bd_show(k_):
+        bd_lab[k_].configure(text="%d %%" % round(V["build_" + k_].get()))
+    for i_, (k_, t_) in enumerate(BUILD_KEYS):
+        r_, c_ = i_ // 2, (i_ % 2) * 3
+        ttk.Label(fbd, text=t_).grid(row=r_, column=c_, sticky="w", padx=(0 if c_ == 0 else 18, 4), pady=1)
+        ttk.Scale(fbd, from_=70, to=130, orient="horizontal", length=170, variable=V["build_" + k_],
+                  command=lambda v, k_=k_: (V["build_" + k_].set(round(float(v))), bd_show(k_))).grid(row=r_, column=c_ + 1)
+        bd_lab[k_] = ttk.Label(fbd, text="100 %", width=6)
+        bd_lab[k_].grid(row=r_, column=c_ + 2, sticky="w")
+
+    def bd_reset():
+        for k_, _t in BUILD_KEYS:
+            V["build_" + k_].set(100.0)
+            bd_show(k_)
+    ttk.Button(fbd, text="Azzera", command=bd_reset).grid(row=(len(BUILD_KEYS) + 1) // 2, column=5, sticky="e", pady=(4, 0))
+    ttk.Label(fbd, text="Generale moltiplica tutte le zone tranne la testa. Mani e piedi non cambiano.",
+              foreground="#666").grid(row=(len(BUILD_KEYS) + 1) // 2, column=0, columnspan=5, sticky="w", pady=(4, 0))
     fx_f = ttk.LabelFrame(tab_b, text="Espressione neutra (mm, uguale a destra e sinistra; ricalcola il personaggio)",
                           padding=6)
     fx_f.pack(fill="x", pady=(6, 0))
@@ -9552,6 +11174,8 @@ def gui():
                 "shoulder_mode": {b: a for a, b in SHMODES}.get(V["shoulder_mode"].get(), "no"),
                 "shoulder_smooth": num("shoulder_smooth", float), "lip_lower_node27": round(float(V["lip27"].get()), 2),
                 "hands": (round(float(V["hands"].get())) if V["hands_on"].get() else None),
+                "build": {k_: round(float(V["build_" + k_].get())) for k_, _t in BUILD_KEYS
+                          if abs(float(V["build_" + k_].get()) - 100) > 0.4},
                 "face_expr": {k_: round(float(V["fx_" + k_].get()), 1) for k_, _, _ in FACE_KEYS
                               if abs(float(V["fx_" + k_].get())) > 0.01},
                 "brows": ({"mode": {b: a for a, b in BROW_MODES}.get(V["brow_mode"].get(), "no"),
@@ -9606,6 +11230,10 @@ def gui():
         V["brow_mode"].set(dict(BROW_MODES).get(bj.get("mode", "no"), BROW_MODES[0][1]))
         V["brow_amt"].set(float(bj.get("amount", 50)))
         brow_lab()
+        bv_ = build_values(job.get("build"))
+        for k_, _t in BUILD_KEYS:
+            V["build_" + k_].set(bv_[k_])
+            bd_show(k_)
         V["hands_on"].set(job.get("hands") is not None)
         V["hands"].set(float(job.get("hands") or 0))
         hands_show()
@@ -9706,10 +11334,21 @@ def gui():
         if r is None:
             return
         path, job = r
+        try:
+            if phys_plan(job, on_line=tlog):              # ossa cuscinetto dei costumi (fisica)
+                with open(path, "w", encoding="utf-8") as fh:
+                    json.dump(job, fh, indent=1, ensure_ascii=False)
+        except ValueError as e:
+            messagebox.showerror("daz2ob", "Fisica: %s" % e)
+            return
 
         def done(rc):
             if rc == 0:
                 tlog("Finito. Gli FBX, le texture e le anteprime sono in %s" % job["outdir"])
+                try:
+                    phys_publish(job, tlog)
+                except Exception as e:
+                    tlog("ATTENZIONE: pnach della fisica non scritto (%s)" % e)
                 if job.get("make_nbd"):
                     make_nbds(job)
         run_bg(["--daz2ob-job", path], "Conversione in corso (uno o due minuti)...", done, clear=False)
@@ -9807,13 +11446,22 @@ def main():
         if exe is None:
             print("ERRORE: non trovo Blender (usa --blender percorso\\blender.exe)")
             return 1
-        rc = run_blender(exe, ["--daz2ob-job", os.path.abspath(argv[1])], print)
         with open(argv[1], encoding="utf-8") as fh:
             job = json.load(fh)
+        try:
+            if phys_plan(job):                            # ossa cuscinetto decise prima della conversione
+                with open(argv[1], "w", encoding="utf-8") as fh:
+                    json.dump(job, fh, indent=1, ensure_ascii=False)
+        except ValueError as e:
+            print("ERRORE: %s" % e)
+            return 1
+        rc = run_blender(exe, ["--daz2ob-job", os.path.abspath(argv[1])], print)
         if rc == 0 and (job.get("make_nbd") or "--nbd" in argv):
             for f in outfit_fbx_files(job):
                 if not to_nbd(f, os.path.splitext(f)[0] + ".nbd", job.get("ambient", 20)):
                     rc = 2
+        if rc == 0:
+            phys_publish(job)
         return rc
     if argv and argv[0] in ("-h", "--help"):
         print(__doc__)
